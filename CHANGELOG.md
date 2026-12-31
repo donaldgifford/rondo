@@ -28,6 +28,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(bench)* Add scale benchmark B — 10/50/100 concurrent VMMs
 - *(remote-write)* Add --external-labels and scale benchmark remote-write
 - *(vmm)* Redesign scale dashboard for fleet-level storytelling
+- *(vmm)* Run the demo guest locally, on NixOS as well as Debian
 
 ### Bug Fixes
 
