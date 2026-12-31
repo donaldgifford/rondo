@@ -27,7 +27,7 @@ The library has four foundational concepts:
 
 ### Storage Layout
 
-```
+```text
 Store Directory
 ├── meta.json                     # store metadata, schema definitions
 ├── series_index.bin              # label set → series ID mapping
@@ -42,7 +42,7 @@ Store Directory
 
 Each slab file is a flat, memory-mapped structure:
 
-```
+```text
 ┌────────────────────────────────────────────────┐
 │ Slab Header (64 bytes)                         │
 │   magic, version, schema_hash, slot_count,     │
@@ -233,7 +233,7 @@ If the project evolves to the point where the VMM itself becomes a product (like
 
 The demo VMM boots a minimal Linux guest (custom initramfs with BusyBox) and runs a synthetic workload that generates measurable metrics across CPU, memory, and I/O dimensions.
 
-```
+```text
 ┌──────────────────────────────────────────────────────┐
 │                    Demo VMM Process                   │
 │                                                       │
@@ -449,7 +449,7 @@ This one is less about performance and more about correctness — the traditiona
 
 ## Part 5: Project Structure
 
-```
+```text
 rondo/
 ├── Cargo.toml                    # workspace root
 ├── README.md

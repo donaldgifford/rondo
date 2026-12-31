@@ -4,7 +4,7 @@ This document describes the byte-level format of rondo slab files.
 
 ## Store Directory Layout
 
-```
+```text
 <store_path>/
   meta.json                    # JSON: schema configs + hashes
   series_index.bin             # JSON: registered series metadata
@@ -56,7 +56,7 @@ After the series directory, starting at offset `64 + max_series * 4`:
 
 The data region uses **columnar layout**. All timestamps are stored contiguously, followed by all values for series 0, then all values for series 1, etc.
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────┐
 │ Timestamp Column (slot_count * 8 bytes)                     │
 │ [ts_0] [ts_1] [ts_2] ... [ts_{N-1}]                        │
@@ -72,12 +72,13 @@ The data region uses **columnar layout**. All timestamps are stored contiguously
 ```
 
 Each slot occupies:
+
 - Timestamp: 8 bytes (`u64`, nanoseconds since Unix epoch)
 - Value: 8 bytes (`f64`, IEEE 754 double)
 
 ### Total File Size
 
-```
+```text
 file_size = 64                            # header
           + max_series * 4                 # series directory
           + slot_count * 8                 # timestamp column
@@ -85,7 +86,8 @@ file_size = 64                            # header
 ```
 
 For a typical VMM schema (600 slots, 30 series):
-```
+
+```text
 64 + 30*4 + 600*8 + 600*30*8 = 64 + 120 + 4800 + 144000 = 148,984 bytes (~145 KB)
 ```
 
@@ -93,7 +95,7 @@ For a typical VMM schema (600 slots, 30 series):
 
 Given a timestamp in nanoseconds:
 
-```
+```text
 slot = (timestamp_ns / interval_ns) % slot_count
 ```
 

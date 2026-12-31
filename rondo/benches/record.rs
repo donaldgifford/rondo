@@ -6,9 +6,10 @@
 
 #![allow(missing_docs, clippy::cast_possible_truncation)]
 
-use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use rondo::schema::{LabelMatcher, SchemaConfig, TierConfig};
 use rondo::store::Store;
+use std::hint::black_box;
 use std::time::Duration;
 use tempfile::tempdir;
 

@@ -2,9 +2,12 @@
 name = "rondo-demo-vmm"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Minimal demo VMM with embedded rondo metrics"
+# A demonstration, not a product: it is never published to crates.io.
+publish = false
 
 [dependencies]
 rondo = { path = "../rondo", version = "0.0.1", features = [
@@ -18,12 +21,14 @@ tracing-subscriber = { workspace = true }
 clap = { workspace = true }
 
 # Linux-only KVM dependencies
-# Pin vm-memory to 0.15 for compatibility with linux-loader 0.12
+# vm-memory is pinned to exactly 0.17.1, the newest version linux-loader 0.13
+# accepts (0.17.2 only re-exports 0.18). If the two diverge, GuestMemoryMmap
+# resolves to two distinct types and the loader's GuestMemory bound fails.
 [target.'cfg(target_os = "linux")'.dependencies]
-kvm-ioctls = "0.19"
-kvm-bindings = { version = "0.10", features = ["fam-wrappers"] }
-vm-memory = { version = "0.15", features = ["backend-mmap"] }
-linux-loader = { version = "0.12", features = ["bzimage", "elf"] }
+kvm-ioctls = "0.25"
+kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
+vm-memory = { version = "=0.17.1", features = ["backend-mmap"] }
+linux-loader = { version = "0.13", features = ["bzimage", "elf"] }
 libc = "0.2"
 
 [dev-dependencies]

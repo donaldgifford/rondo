@@ -1,10 +1,11 @@
 [package]
 name = "rondo"
 version = "0.0.1"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 description = "Embedded round-robin time-series storage engine"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/donaldgifford/rondo"
+license.workspace = true
+repository.workspace = true
 keywords = ["time-series", "metrics", "embedded", "round-robin", "monitoring"]
 categories = ["database", "embedded"]
 

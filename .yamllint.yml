@@ -1,0 +1,61 @@
+---
+# $schema=https://www.schemastore.org/yamllint.json
+# yamllint configuration for project
+
+extends: default
+
+rules:
+  # Line length - GitHub Actions can have long lines
+  line-length:
+    max: 120
+    level: warning
+    # Inherited from the registry defaults with a long schema URL.
+    ignore: |-
+      .markdownlint.yaml
+
+  # Indentation - 2 spaces
+  indentation:
+    spaces: 2
+    indent-sequences: true
+
+  # Comments - require space after #
+  comments:
+    min-spaces-from-content: 1
+
+  # Trailing spaces
+  # trailing-spaces: enable
+
+  # Document start (---) - not required for all files
+  document-start:
+    present: true
+
+  # Truthy values - allow yes/no/on/off
+  truthy:
+    allowed-values: ["true", "false", "yes", "no", "on", "off"]
+    check-keys: false
+
+  # Empty values
+  empty-values:
+    forbid-in-block-mappings: true
+    forbid-in-flow-mappings: true
+    # Bare triggers such as `pull_request:` and `workflow_dispatch:` are the
+    # idiomatic form in workflows.
+    ignore: |-
+      .github/workflows/
+
+  # Brackets
+  brackets:
+    min-spaces-inside: 0
+    max-spaces-inside: 0
+
+  # Braces
+  braces:
+    min-spaces-inside: 0
+    max-spaces-inside: 1
+
+ignore: |-
+  node_modules/
+  vendor/
+  .git/
+  .docz.yaml
+  target/

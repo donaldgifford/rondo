@@ -94,7 +94,7 @@ rondo is **78x faster than file I/O** and **284x faster than network I/O** at p9
 
 rondo uses fixed-size ring buffers with columnar layout:
 
-```
+```text
 Store directory:
   meta.json              # Schema definitions
   schema_0/
@@ -127,6 +127,23 @@ See [docs/architecture.md](docs/architecture.md) for the full architecture overv
 | `rondo` | Core library — store, ring buffers, consolidation, export |
 | `rondo-cli` | CLI tool for inspection, queries, and benchmarks |
 | `rondo-demo-vmm` | Minimal demo VMM with embedded metrics (Linux/KVM only) |
+
+## Minimum Rust version
+
+rondo builds on Rust 1.100 and later. The minimum is `rust-version` in the
+root `Cargo.toml`, every crate inherits it, and CI checks it on each pull
+request. Raising it is a minor-version change.
+
+## Development
+
+Tools are pinned in `mise.toml`; tasks run through [just](https://just.systems/):
+
+```bash
+mise trust && mise install
+just ci        # everything CI runs
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

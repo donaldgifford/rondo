@@ -275,7 +275,7 @@ The library (Phases 1-3) is identical across all plans. Only Phase 4 changes if 
 
 ## Phase Dependency Graph
 
-```
+```text
 Phase 1 (Foundation)
     │
     ├──→ Phase 2 (Consolidation)
@@ -300,6 +300,7 @@ Phase 1 is the critical path. Phase 2 and early Phase 3 work (drain, CLI info/qu
 **After Phase 1**: If `record()` benchmark does not meet < 50ns target, investigate before proceeding. The slab/ring design may need revision.
 
 **During Phase 4**: If VMM engineering is consuming disproportionate effort:
+
 - **Switch to Plan B (Firecracker agent)**: Replace tasks 4.1-4.4 and 4.11 with: Firecracker FIFO parser, per-VM store lifecycle, epoll loop, VM discovery. Keep tasks 4.5-4.10 (metrics integration, HTTP API) largely unchanged.
 - **Switch to Plan C (Cloud Hypervisor fork)**: Fork CH, add rondo dependency, instrument `vcpu_run()` and virtio handlers. ~300-500 lines of diff against upstream.
 
@@ -314,6 +315,7 @@ Use the `rust-development` skills throughout implementation to enforce idiomatic
 ### Architecture and Design (use `rust-development:rust-architect`)
 
 Invoke **before writing code** for each new module or significant type:
+
 - Validate ownership model for `Store`, `Slab`, `SeriesHandle` — ensure borrows are minimal on the hot path
 - Review trait design: whether `ConsolidationFn` should be an enum vs trait object vs function pointer (enum is preferred for this project — no dynamic dispatch on hot path)
 - Evaluate error type hierarchy: `thiserror` enum per module vs single crate-level error type
@@ -322,6 +324,7 @@ Invoke **before writing code** for each new module or significant type:
 ### Performance Review (use `rust-development:rust-performance`)
 
 Invoke at key performance checkpoints:
+
 - **After task 1.5** (`record()` implementation): Profile for hidden allocations, unnecessary bounds checks, suboptimal mmap access patterns. Verify the write path compiles to minimal instructions.
 - **After task 1.9** (microbenchmark): If < 50ns target is missed, use this to identify bottlenecks — cache line contention, branch misprediction, unnecessary pointer indirection.
 - **After task 2.2** (`consolidate()`): Review consolidation loop for vectorization opportunities, unnecessary copies, and allocation in the scan path.
@@ -330,6 +333,7 @@ Invoke at key performance checkpoints:
 ### Code Review (use `rust-development:review`)
 
 Invoke **after completing each task** before moving to the next:
+
 - Idiomatic patterns: proper use of `Result`, `Option`, iterator chains, slice operations
 - Safety: all `unsafe` blocks have `// SAFETY:` comments, minimal unsafe surface area, sound abstractions over raw mmap pointers
 - Error handling: no `.unwrap()` in library code (only in tests/benches), `?` propagation, descriptive error variants
@@ -338,6 +342,7 @@ Invoke **after completing each task** before moving to the next:
 ### Test Generation (use `rust-development:test`)
 
 Invoke **when writing tests** for each module:
+
 - Unit tests co-located in each module (`#[cfg(test)] mod tests`)
 - Integration tests in `rondo/tests/` for cross-module flows
 - Property-based tests with `proptest` for storage invariants (ring buffer correctness, consolidation math, no stale reads after wraparound)

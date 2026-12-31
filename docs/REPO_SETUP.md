@@ -1,8 +1,13 @@
 # rondo — Repository Setup & Development Guide
 
+> **Historical.** This is the plan the repository was bootstrapped from. The
+> versions, workflows and commands below are what was planned then, not what
+> is used now. For the current setup see [CONTRIBUTING.md](../CONTRIBUTING.md),
+> the `justfile`, `mise.toml` and `.github/workflows/`.
+
 ## Repository Structure
 
-```
+```text
 rondo/
 ├── .github/
 │   ├── workflows/
@@ -439,7 +444,7 @@ Simple trunk-based development:
 
 Use conventional commits for clean changelog generation with `git-cliff`:
 
-```
+```text
 feat(store): implement zero-alloc record() write path
 fix(ring): handle wraparound at slot boundary correctly
 perf(slab): switch to direct mmap pointer arithmetic

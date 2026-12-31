@@ -72,6 +72,7 @@ Rondo store disk usage is consistent at **1.1 MB per VM** (16 series × 3 tiers)
 ### Prometheus Stack Estimates
 
 Per-VM overhead for traditional monitoring:
+
 - **node-exporter**: ~25 MB RSS per instance
 - **Prometheus server**: ~100 MB base + ~3 MB per scrape target
 - **Network**: ~50 kB per scrape × N targets / 15s interval
@@ -100,14 +101,14 @@ Peak RSS includes KVM guest memory pages faulted in by the hypervisor (128 MiB a
 - All 100 VMs booted, ran workload, and shut down within 44 seconds
 - Prometheus estimates based on published node-exporter and Prometheus resource profiles
 
-Run with: `make vmm-bench-scale`
+Run with: `just vmm-bench-scale`
 
 ## Scale Benchmark with Remote-Write
 
 The scale benchmark can push metrics to Prometheus via remote-write, making results visible in the Grafana scale dashboard (`Rondo Scale Benchmark`). Each VMM instance gets an `--external-labels instance=vmm_N` flag so all series are distinguishable.
 
 ```bash
-make vmm-bench-scale-remote-write
+just vmm-bench-scale-remote-write
 ```
 
 This runs 10/50/100 concurrent VMMs with `--remote-write` pointed at the external Prometheus. The Grafana dashboard shows per-instance uptime, RSS, FDs, and aggregate vCPU exit patterns.
@@ -116,11 +117,12 @@ This runs 10/50/100 concurrent VMMs with `--remote-write` pointed at the externa
 
 Detailed criterion benchmarks for the `record()` hot path:
 
-```
+```text
 cargo bench -p rondo -- record
 ```
 
 Benchmark groups:
+
 - `record/single_series` — Single series write latency
 - `record/series_count/{1,10,30,100}` — Scaling with series count
 - `record_batch/series_count/{1,10,30,100}` — Batch write performance
