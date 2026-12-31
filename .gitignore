@@ -13,25 +13,41 @@ target
 # Contains mutation testing data
 **/mutants.out*/
 
-# RustRover
-#  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
-#  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
-#  and can be added to the global gitignore or merged into this file.  For a more nuclear
-#  option (not recommended) you can uncomment the following to ignore the entire idea folder.
-#.idea/
+# Coverage reports (just coverage)
+lcov.info
 
-
-# Added by cargo
-/target
-
-# Extras
-*.swp
-*.swo
-.idea/
-.vscode/
+# Profiling output
 *.prof
 *.svg
 
-# Example output
-consolidation_demo_store/
+# Environment files
+.env
 
+# Editor/IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*.iml
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Claude Code session-local state and worktrees
+.claude/*.local.md
+.claude/settings.local.json
+.claude/worktrees/
+
+# Keys and certs
+*.pem
+*.cert
+
+# Example and demo output
+consolidation_demo_store/
+vmm_metrics/
+vmm_disk.img
+
+# Changelog drift check scratch file
+CHANGELOG.generated.md

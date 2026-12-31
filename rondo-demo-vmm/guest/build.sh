@@ -16,6 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="${SCRIPT_DIR}/out"
 ROOTFS="${SCRIPT_DIR}/build/rootfs"
 
+# shellcheck disable=SC2012 # kernel image names have no odd characters
 KERNEL="$(ls /boot/vmlinuz-* 2>/dev/null | sort -V | tail -1)"
 # Prefer busybox-static for initramfs (no dynamic linker needed)
 if [ -x /bin/busybox-static ]; then

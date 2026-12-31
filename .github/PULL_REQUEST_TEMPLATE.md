@@ -16,7 +16,4 @@
 
 ## Checklist
 
-- [ ] `cargo fmt --all -- --check` passes
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
-- [ ] `cargo nextest run --workspace` passes
-- [ ] `cargo deny check` passes
+- [ ] `just ci` passes (formatting, clippy, cargo-deny, linters, tests, docs)

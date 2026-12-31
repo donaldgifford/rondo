@@ -1,3 +1,5 @@
+---
+# yaml-language-server: $schema=https://www.schemastore.org/github-workflow.json
 name: CI
 
 on:
@@ -6,64 +8,94 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
 
+# The jobs run the same just recipes as `just ci`, with the tools pinned in
+# mise.toml, so a local `just ci` reproduces them.
 jobs:
+  labeler:
+    name: Label PR
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/labeler@v6
+
   check:
     name: Check & Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v6
+      - name: Set up mise
+        uses: jdx/mise-action@v4
         with:
-          components: rustfmt, clippy
+          experimental: true
       - uses: Swatinem/rust-cache@v2
-      - name: Format check
-        run: cargo fmt --all -- --check
-      - name: TOML format check
-        run: |
-          cargo install taplo-cli --locked
-          taplo fmt --check
+      - name: Format check (rustfmt and taplo)
+        run: just fmt-check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: just clippy
+      - name: Docs (rustdoc warnings as errors)
+        run: just doc
       - name: Deny check
-        run: |
-          cargo install cargo-deny --locked
-          cargo deny check
+        run: just deny
+
+  repo-lint:
+    name: Repo Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up mise
+        uses: jdx/mise-action@v4
+        with:
+          experimental: true
+      - name: YAML
+        run: just lint-yaml
+      - name: Workflows
+        run: just lint-actions
+      - name: Markdown
+        run: just lint-md
+      - name: Shell
+        run: just lint-shell
 
   test:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v6
+      - name: Set up mise
+        uses: jdx/mise-action@v4
+        with:
+          experimental: true
       - uses: Swatinem/rust-cache@v2
-      - name: Install nextest
-        run: cargo install cargo-nextest --locked
       - name: Run tests
-        run: cargo nextest run --workspace
+        run: just test
       - name: Run doctests
-        run: cargo test --workspace --doc
+        run: just test-doc
 
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v6
+      - name: Set up mise
+        uses: jdx/mise-action@v4
         with:
-          components: llvm-tools-preview
+          experimental: true
       - uses: Swatinem/rust-cache@v2
-      - name: Install llvm-cov
-        run: cargo install cargo-llvm-cov --locked
       - name: Generate coverage
-        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+        run: just coverage
       - name: Upload coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v6
         with:
           files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
   bench:
@@ -71,19 +103,36 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v6
+      - name: Set up mise
+        uses: jdx/mise-action@v4
+        with:
+          experimental: true
       - uses: Swatinem/rust-cache@v2
       - name: Run benchmarks
-        run: cargo bench --workspace -- --output-format bencher | tee bench_output.txt
+        run: just bench --output-format bencher | tee bench_output.txt
 
+  # Builds with the minimum supported Rust version instead of the mise
+  # toolchain. The version is read from `rust-version` in Cargo.toml, so there
+  # is one place to change it. It runs on every pull request: crates that
+  # embed rondo rely on the declared minimum being true.
   msrv:
     name: MSRV Check
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: actions/checkout@v6
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: |
+          version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@v2
+      # `+<version>` because rust-toolchain.toml would otherwise select stable.
       - name: Check MSRV
-        run: cargo check --workspace
+        run: cargo "+$MSRV" check --workspace --all-features --all-targets --locked
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
