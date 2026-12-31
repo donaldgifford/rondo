@@ -1,10 +1,11 @@
 [package]
 name = "rondo-cli"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 description = "CLI for rondo time-series storage engine"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/donaldgifford/rondo/rondo-cli"
+license.workspace = true
+repository.workspace = true
 keywords = ["time-series", "metrics", "embedded", "round-robin", "monitoring"]
 categories = ["database", "embedded"]
 

@@ -9,7 +9,7 @@
 //! The Store acts as the central coordinator:
 //! - Manages store directory with meta.json and slab files
 //! - Owns SeriesRegistry for series registration and handle management
-//! - Maintains ring buffers indexed by [schema_index][tier_index]
+//! - Maintains ring buffers indexed by `[schema_index][tier_index]`
 //! - Provides zero-allocation record() hot path for writes
 //! - Handles store lifecycle (create, open, close)
 //!
@@ -111,7 +111,7 @@ pub struct Store {
     schemas: Vec<SchemaConfig>,
     /// Series registry managing series registration and handles.
     registry: SeriesRegistry,
-    /// Ring buffers indexed by [schema_index][tier_index].
+    /// Ring buffers indexed by `[schema_index][tier_index]`.
     rings: Vec<Vec<RingBuffer>>,
 }
 
