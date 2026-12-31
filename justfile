@@ -123,6 +123,19 @@ bench *args:
 bench-compare:
     cargo run -p rondo --release --example benchmark_comparison
 
+# Build the guest for this host: a link to its kernel, and a busybox initramfs
+[group('demo')]
+guest:
+    ./rondo-demo-vmm/guest/build.sh
+
+# Boot the demo guest under KVM on this host; extra args go to the VMM (e.g. --disk vmm_disk.img)
+[group('demo')]
+demo *args: guest
+    rm -rf vmm_metrics
+    cargo run -p rondo-demo-vmm -- --kernel {{ vmm_kernel }} --initramfs {{ vmm_initramfs }} {{ args }}
+    @echo '=== Post-run metrics store ==='
+    cargo run -q -p rondo-cli -- info vmm_metrics
+
 # Check that the workspace builds on the minimum supported Rust version
 [group('gate')]
 msrv:
@@ -157,7 +170,8 @@ ci: fmt-check lint test test-doc doc
 # ─── Remote VMM (Linux/KVM box) ──────────────────────────────────────────
 #
 # These sync the source to `vmm_host` and build, test or run there. On a
-# Linux host with /dev/kvm the plain recipes above do the same locally.
+# Linux host with /dev/kvm the plain recipes above, `just guest` and
+# `just demo` do the same locally.
 # vmm-sync is `rsync --delete`, which removes the guest artifacts on the
 # remote (guest/out); `just vmm-guest` builds them again.
 

@@ -107,6 +107,8 @@ The workflow publishes with the `CARGO_REGISTRY_TOKEN` repository secret.
 
 ## The demo VMM
 
-`rondo-demo-vmm` needs Linux and `/dev/kvm`. The `vmm-*` recipes in the
-`justfile` sync the source to a remote Linux box and build, test and run it
-there; see `CLAUDE.md` and `deploy/README.md`.
+`rondo-demo-vmm` needs Linux and `/dev/kvm`. On such a host, `just demo` builds
+the guest (the host's kernel and a busybox initramfs) and boots it, and
+`just demo --disk vmm_disk.img` adds a virtio-blk disk. From a host without
+KVM, the `vmm-*` recipes sync the source to a remote Linux box and build, test
+and run it there; see `CLAUDE.md` and `deploy/README.md`.

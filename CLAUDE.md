@@ -93,9 +93,21 @@ Renovate (`renovate.json5`) proposes dependency and tool updates.
 - Trunk-based development on `main`
 - Dual license: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`)
 
-## Remote VMM Development
+## Demo VMM Development
 
-The demo VMM (`rondo-demo-vmm`) requires Linux/KVM. From a host without KVM it is developed on a remote Linux box. **Always use the `vmm-*` just recipes for remote operations** — never SSH directly. The host is the `vmm_host` variable in the `justfile`.
+The demo VMM (`rondo-demo-vmm`) requires Linux and `/dev/kvm`.
+
+**On a Linux host with KVM, run it locally:**
+
+```bash
+just guest                        # link the host kernel, build a busybox initramfs (guest/out/)
+just demo                         # guest + boot it under KVM + show the metrics store
+just demo --disk vmm_disk.img     # extra args go to the VMM
+```
+
+`guest/build.sh` finds the host kernel, its virtio modules and a static busybox on Debian/Ubuntu (`/boot/vmlinuz-*`, `busybox-static`) and on NixOS (`/run/current-system/kernel`, `pkgsStatic.busybox` built with nix). Set `KERNEL`, `BUSYBOX` or `MODULES_DIR` to override.
+
+**From a host without KVM (macOS), use the remote Linux box.** Use the `vmm-*` just recipes for remote operations, never SSH directly. The host is the `vmm_host` variable in the `justfile`.
 
 ```bash
 just vmm-sync                     # rsync source to remote
