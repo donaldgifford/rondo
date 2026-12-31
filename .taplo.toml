@@ -1,0 +1,2 @@
+# taplo configuration. Skip build output.
+exclude = ["**/target/**"]

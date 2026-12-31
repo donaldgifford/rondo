@@ -8,7 +8,7 @@ rondo is an embedded round-robin time-series storage engine designed for VMMs an
 
 The `Store` is the top-level entry point. It manages a directory containing slab files, schema metadata, and series registrations.
 
-```
+```text
 my_metrics/
   meta.json                  # Schema definitions + hashes
   series_index.bin           # Registered series (name, labels, column)
@@ -28,6 +28,7 @@ A schema defines a class of metrics with shared retention policy. Each schema co
 - **Consolidation function**: How higher-res data is downsampled (avg, min, max, sum, count, last)
 
 Example: a VMM metrics schema with 3 tiers:
+
 - Tier 0: 1s interval, 10min retention (600 slots) — raw data
 - Tier 1: 10s interval, 6h retention (2160 slots) — averaged
 - Tier 2: 5min interval, 7d retention (2016 slots) — averaged
@@ -36,7 +37,7 @@ Example: a VMM metrics schema with 3 tiers:
 
 A series is a single time-series identified by a name and a set of key-value labels:
 
-```
+```text
 vcpu_exits_total{reason="io"}
 blk_bytes_total{direction="read"}
 vmm_rss_bytes{}
@@ -48,7 +49,7 @@ Series are registered once at startup. Registration returns a `SeriesHandle` —
 
 Each (schema, tier) pair has a ring buffer backed by a memory-mapped file (slab). The ring buffer stores data in columnar layout:
 
-```
+```text
 | Timestamp column | Series 0 values | Series 1 values | ... |
 | slot_0 ts        | slot_0 val      | slot_0 val      |     |
 | slot_1 ts        | slot_1 val      | slot_1 val      |     |
@@ -61,7 +62,7 @@ When the ring wraps, oldest data is overwritten. This guarantees bounded, predic
 
 ### Write Path (Hot)
 
-```
+```text
 store.record(handle, value, timestamp)
   └─> ring_buffer.write(column, value, timestamp)
         └─> compute slot = (timestamp / interval) % slot_count
@@ -73,7 +74,7 @@ No heap allocation. No syscall. Just pointer arithmetic and mmap writes. Measure
 
 ### Consolidation
 
-```
+```text
 store.consolidate()
   └─> for each schema:
         for each tier pair (source → dest):
@@ -88,7 +89,7 @@ Consolidation is called explicitly (typically on a 1s timer). It cascades: tier 
 
 ### Query Path
 
-```
+```text
 store.query(handle, tier, start, end)
   └─> ring_buffer.read(column, start, end)
         └─> compute start_slot, end_slot from timestamps
@@ -102,7 +103,7 @@ store.query_auto(handle, start, end)
 
 ### Export Path
 
-```
+```text
 store.drain(&mut cursor, tier)
   └─> for each series in schema:
         read all points since cursor position
@@ -118,7 +119,7 @@ remote_write::push(&config, &exports, &store)
 
 ## Crate Structure
 
-```
+```text
 rondo/                  # Core library
   src/
     store.rs            # Store: open, record, query, consolidate, drain

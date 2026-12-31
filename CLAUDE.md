@@ -8,48 +8,43 @@ Rondo is an embedded round-robin time-series storage engine written in Rust. It 
 
 ## Build & Development Commands
 
+Tools (Rust, just, nextest, cargo-deny, taplo, the linters, git-cliff) are pinned in `mise.toml`: `mise trust && mise install`. Tasks run through [just](https://just.systems/); `just` with no arguments lists every recipe. There is no Makefile.
+
 ```bash
-# Build
-cargo build --workspace
-
-# Test (prefer nextest)
-cargo nextest run --workspace
-cargo nextest run -p rondo test_name        # single test
-cargo test --workspace --doc                 # doctests only
-
-# Lint & format
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo deny check
-
-# Full CI check locally
-cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo deny check && cargo nextest run --workspace
-
-# Benchmarks
-cargo bench -p rondo -- record
-
-# Coverage
-cargo llvm-cov --workspace --lcov --output-path lcov.info
-
-# Changelog (generate from conventional commits)
-git cliff --output CHANGELOG.md              # full changelog
-git cliff --latest --strip header            # latest release notes only
-
-# Watch mode
-cargo watch -x "nextest run" -x "clippy --workspace"
+just build                # cargo build --workspace
+just test                 # cargo nextest run --workspace --all-features
+just test record          # args go to nextest: tests whose name contains "record"
+just crate=rondo test     # narrow any recipe to one crate
+just test-doc             # doctests (nextest does not run them)
+just fmt                  # rustfmt and taplo, in place
+just clippy               # clippy, warnings as errors (all features, then rondo with none)
+just deny                 # cargo deny check
+just lint                 # clippy, deny, yamllint, actionlint, markdownlint, shellcheck
+just doc                  # rustdoc, warnings as errors
+just check                # pre-commit gate: fmt-check, clippy, test
+just ci                   # everything CI runs. Run it before opening a PR
+just msrv                 # cargo check on the minimum supported Rust version
+just bench record         # criterion benchmarks
+just coverage             # lcov.info via cargo-llvm-cov
+just changelog            # preview unreleased changelog entries
+just changelog-write      # regenerate CHANGELOG.md (CI fails a PR whose CHANGELOG.md is stale)
 ```
+
+Under mise, `cargo` is the toolchain pinned in `mise.toml` (the development toolchain). The minimum supported Rust version is separate: `rust-version` in the root `Cargo.toml`.
 
 ## Workspace Structure
 
-Cargo workspace (resolver v2) with two active crates:
+Cargo workspace (resolver v3, which keeps `cargo update` within the MSRV) with three crates under the repository root:
+
 - **`rondo/`** — Core library crate. All storage engine logic lives here.
 - **`rondo-cli/`** — CLI tool for interacting with rondo stores.
+- **`rondo-demo-vmm/`** — Minimal KVM demo VMM with embedded rondo metrics. Linux only, `publish = false`.
 
-Future crates (commented out in workspace): `rondo-fc-agent` (Firecracker agent), `rondo-demo-vmm`.
+Every crate inherits `edition`, `rust-version`, `license` and `repository` from `[workspace.package]` and has `[lints] workspace = true`; a new crate must do both.
 
 ### Workspace Dependencies
 
-Dependencies are pinned at the workspace level in the root `Cargo.toml` and inherited by crates with `{ workspace = true }`. Active dependencies: memmap2, serde (+derive), serde_json, thiserror, tracing, tracing-subscriber (+env-filter), clap (+derive), tokio (+full), criterion (+html_reports).
+Shared dependencies are declared in `[workspace.dependencies]` in the root `Cargo.toml` and inherited with `{ workspace = true }`. Do not declare one there that no crate uses (cargo warns, and clippy runs with `-D warnings`). The rust-vmm crates are declared in `rondo-demo-vmm/Cargo.toml`; `vm-memory` is pinned to the exact version `linux-loader` accepts (see the comment there).
 
 ## Architecture (Planned)
 
@@ -62,6 +57,7 @@ The storage engine is built around these core abstractions (see `docs/MVP.md` fo
 - **Tier** — Resolution level within a schema (e.g., 1s/10m, 10s/6h, 5m/7d)
 
 **Key design constraints:**
+
 - Single-writer assumption (no locking on hot path)
 - Zero heap allocation on the `record()` write path
 - No background threads — caller drives all maintenance via `consolidate()`
@@ -69,7 +65,7 @@ The storage engine is built around these core abstractions (see `docs/MVP.md` fo
 
 ## Coding Standards
 
-- **Edition**: Rust 2024, MSRV 1.93
+- **Edition**: Rust 2024. MSRV 1.100, matching naos (`rust-version` in the root `Cargo.toml`; CI checks it on every PR, and consumers such as naos depend on it, so do not use newer std APIs or raise it casually). Development toolchain: 1.101 (`mise.toml`)
 - **Line width**: 100 characters (rustfmt.toml)
 - **Unsafe**: All unsafe blocks must have `// SAFETY:` comments (`undocumented_unsafe_blocks = "deny"`). Unsafe ops in unsafe fns are denied.
 - **Docs**: `missing_docs` is warned — all public items need doc comments
@@ -78,10 +74,17 @@ The storage engine is built around these core abstractions (see `docs/MVP.md` fo
 
 ## CI
 
-Three GitHub Actions workflows in `.github/workflows/`:
-- **ci.yml** — Format check, TOML format (taplo), clippy, cargo-deny, nextest, doctests, coverage (llvm-cov → codecov), benchmarks (main only), MSRV check (main only)
+GitHub Actions workflows in `.github/workflows/`. They install tools with mise and run the same just recipes as `just ci`:
+
+- **ci.yml** — PR labeler, fmt (rustfmt + taplo), clippy, rustdoc, cargo-deny, repo linters, nextest, doctests, coverage (llvm-cov → codecov), MSRV check, benchmarks (main only)
+- **changelog.yml** — fails a PR whose `CHANGELOG.md` differs from `git-cliff -o CHANGELOG.md`
+- **changelog-regen.yml** — regenerates `CHANGELOG.md` on main
+- **pr-labels.yml** — requires exactly one of `major`, `minor`, `patch`, `dont-release` on a PR
+- **trufflehog.yml** — secret scanning
 - **audit.yml** — Weekly security audit + on Cargo.toml/lock changes
-- **release.yml** — On `v*` tags: generates release notes via git-cliff, creates GitHub release, publishes to crates.io
+- **release.yml** — On `v*` tags: publishes to crates.io (`scripts/publish-crates.sh`), then creates the GitHub release with git-cliff notes
+
+Renovate (`renovate.json5`) proposes dependency and tool updates.
 
 ## Git Conventions
 
@@ -90,40 +93,52 @@ Three GitHub Actions workflows in `.github/workflows/`:
 - Trunk-based development on `main`
 - Dual license: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`)
 
-## Remote VMM Development
+## Demo VMM Development
 
-The demo VMM (`rondo-demo-vmm`) requires Linux/KVM and is developed on a remote Linux box. **Always use Makefile targets for remote operations** — never SSH directly.
+The demo VMM (`rondo-demo-vmm`) requires Linux and `/dev/kvm`.
+
+**On a Linux host with KVM, run it locally:**
 
 ```bash
-# Remote operations (all via Makefile)
-make vmm-sync                     # rsync source to remote
-make vmm-build                    # sync + build on remote
-make vmm-build-release            # sync + release build
-make vmm-test                     # sync + run all tests
-make vmm-test-vmm                 # sync + run VMM tests only
-make vmm-clippy                   # sync + clippy on remote
-make vmm-run ARGS="--kernel ..."  # sync + build + run VMM
-make vmm-demo                     # full demo: build + guest + run + query metrics
-make vmm-demo-query               # query metrics store from previous demo run
-make vmm-demo-remote-write        # demo with Prometheus remote-write export (45s workload)
-make vmm-guest                    # sync + build guest initramfs
-make vmm-bench                    # sync + run write-path benchmarks
-make vmm-bench-15                 # 15s VM lifecycle benchmark
-make vmm-bench-30                 # 30s VM lifecycle benchmark
-make vmm-bench-45                 # 45s VM lifecycle benchmark
-make vmm-bench-capture            # run all lifecycle benchmarks (15/30/45s)
-make vmm-shell                    # open SSH shell on remote
-make vmm-ssh CMD="..."            # run arbitrary command on remote
-make vmm-check-kvm                # verify KVM availability
+just guest                        # link the host kernel, build a busybox initramfs (guest/out/)
+just demo                         # guest + boot it under KVM + show the metrics store
+just demo --disk vmm_disk.img     # extra args go to the VMM
 ```
 
-**Important**: `vmm-run` and `vmm-build` do `rsync --delete` which removes guest build artifacts (`out/`). Rebuild the guest after sync with `make vmm-guest`, or use `make vmm-ssh CMD="..."` to avoid re-syncing.
+`guest/build.sh` finds the host kernel, its virtio modules and a static busybox on Debian/Ubuntu (`/boot/vmlinuz-*`, `busybox-static`) and on NixOS (`/run/current-system/kernel`, `pkgsStatic.busybox` built with nix). Set `KERNEL`, `BUSYBOX` or `MODULES_DIR` to override.
+
+**From a host without KVM (macOS), use the remote Linux box.** Use the `vmm-*` just recipes for remote operations, never SSH directly. The host is the `vmm_host` variable in the `justfile`.
+
+```bash
+just vmm-sync                     # rsync source to remote
+just vmm-build                    # sync + build on remote
+just vmm-build-release            # sync + release build
+just vmm-test                     # sync + run all tests
+just vmm-test-vmm                 # sync + run VMM tests only
+just vmm-clippy                   # sync + clippy on remote
+just vmm-run --kernel ...         # sync + build + run VMM
+just vmm-demo                     # full demo: build + guest + run + query metrics
+just vmm-demo-disk                # demo with a virtio-blk disk
+just vmm-demo-query               # query metrics store from previous demo run
+just vmm-demo-remote-write        # demo with Prometheus remote-write export (45s workload)
+just vmm-guest                    # sync + build guest initramfs
+just vmm-bench                    # sync + run write-path benchmarks
+just vmm-bench-lifecycle 30       # VM lifecycle benchmark (15, 30 or 45 seconds)
+just vmm-bench-capture            # run all lifecycle benchmarks (15/30/45s)
+just vmm-bench-scale              # 10/50/100 concurrent VMMs
+just vmm-shell                    # open SSH shell on remote
+just vmm-ssh <command>            # run arbitrary command on remote
+just vmm-check-kvm                # verify KVM availability
+```
+
+**Important**: `vmm-run` and `vmm-build` do `rsync --delete` which removes guest build artifacts (`out/`). Rebuild the guest after sync with `just vmm-guest`, or use `just vmm-ssh <command>` to avoid re-syncing.
 
 **Remote environment**: The remote box pushes metrics to Prometheus via remote-write. Grafana dashboard is deployed via grafana-operator CRDs. See `deploy/README.md` for the full pipeline setup.
 
 ## Monitoring / Deploy
 
 K8s manifests for the metrics pipeline live in `deploy/`:
+
 - `deploy/k8s/` — GrafanaDashboard CR + ConfigMap (apply with `kubectl apply -f deploy/k8s/`)
 - `deploy/grafana/` — Dashboard JSON source of truth
 - `deploy/README.md` — Setup guide
@@ -133,6 +148,6 @@ K8s manifests for the metrics pipeline live in `deploy/`:
 - `docs/VISION.md` — Project vision and non-goals
 - `docs/MVP.md` — Detailed MVP plan with API surface, storage layout, and milestones
 - `docs/MVP-ALT.md` — Alternative design exploration
-- `docs/REPO_SETUP.md` — Full development guide, CI specs, testing strategy
+- `docs/REPO_SETUP.md` — The original bootstrap plan (historical; see `CONTRIBUTING.md` for the current setup)
 - `docs/IMPLEMENTATION.md` — Phase-by-phase implementation tracker
 - `docs/BENCHMARK_PLAN.md` — Benchmark readiness plan (lifecycle benchmarks, scale investigation)

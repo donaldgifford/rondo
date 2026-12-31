@@ -65,7 +65,7 @@ Instead of piping Firecracker's metrics JSON to a remote system, we build a ligh
 3. Runs consolidation ticks
 4. Exports consolidated tiers upstream on a configurable interval
 
-```
+```text
 ┌──────────────────────────────────────────────────────────────┐
 │                         Host                                  │
 │                                                               │
@@ -223,7 +223,7 @@ Fork Cloud Hypervisor and add rondo instrumentation directly in the VMM's hot pa
 
 The key instrumentation points in CH's codebase:
 
-```
+```text
 cloud-hypervisor/
 ├── vmm/src/
 │   ├── cpu.rs              # vCPU thread — KVM_RUN loop
@@ -305,7 +305,7 @@ Total estimated diff: 300-500 lines against upstream CH. Maintainable as a patch
 
 ### Architecture with CH Fork
 
-```
+```text
 ┌──────────────────────────────────────────────────────────────┐
 │                         Host                                  │
 │                                                               │
@@ -453,7 +453,7 @@ Combined timeline: ~9 weeks for both, with a shippable artifact at week 7.
 
 ## Project Structure (Plan B — Firecracker Agent)
 
-```
+```text
 rondo/
 ├── Cargo.toml                       # workspace root
 ├── README.md
@@ -502,7 +502,7 @@ rondo/
 
 ## Project Structure (Plan C — Cloud Hypervisor Fork)
 
-```
+```text
 rondo/
 ├── (same library, CLI, and benchmark structure as above)
 │

@@ -145,7 +145,7 @@ Today, these metrics either go uncollected (because there is no standard way to 
 
 ### Architecture
 
-```
+```text
 ┌─────────────────────────────────────────────────────────┐
 │                    Host                                  │
 │                                                          │

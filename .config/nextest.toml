@@ -1,0 +1,4 @@
+# A hung test (a guest that never exits, a blocked mmap flush) should fail the
+# run instead of holding it until the CI job times out.
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }

@@ -4,7 +4,7 @@ Kubernetes manifests for the rondo VMM metrics pipeline.
 
 ## Metrics Pipeline
 
-```
+```text
 rondo-demo-vmm (10.10.11.33:9100)
   └─ export thread (every 10s)
        └─ drain tier 0 → protobuf + snappy → HTTP POST
@@ -29,6 +29,7 @@ kubectl apply -f deploy/k8s/
 ```
 
 This creates:
+
 - `ConfigMap/rondo-vmm-dashboard` — the Grafana dashboard JSON
 - `GrafanaDashboard/rondo-vmm-dashboard` — tells the grafana-operator to load the dashboard
 
@@ -37,16 +38,16 @@ The dashboard appears in the **Rondo** folder in Grafana.
 ## Run the VMM with Remote-Write
 
 ```bash
-# From the project root (uses Makefile to sync, build, and run on remote box)
-make vmm-demo-remote-write
+# From the project root (syncs, builds, and runs on the remote box)
+just vmm-demo-remote-write
 ```
 
-This runs a 45-second VM workload on the remote box with `--remote-write` pointing to the Prometheus endpoint configured in `VMM_REMOTE_WRITE` (Makefile variable).
+This runs a 45-second VM workload on the remote box with `--remote-write` pointing to the Prometheus endpoint configured in `vmm_remote_write` (a justfile variable).
 
 To override the endpoint:
 
 ```bash
-make vmm-demo-remote-write VMM_REMOTE_WRITE=https://your-prometheus/api/v1/write
+just vmm_remote_write=https://your-prometheus/api/v1/write vmm-demo-remote-write
 ```
 
 ## Dashboard Panels
@@ -65,16 +66,19 @@ make vmm-demo-remote-write VMM_REMOTE_WRITE=https://your-prometheus/api/v1/write
 The VMM registers 16 series across three categories:
 
 **vCPU metrics** (recorded on every KVM exit):
+
 - `vcpu_exits_total{reason=io|mmio|hlt|shutdown|other}` — exit count by reason
 - `vcpu_exit_duration_ns` — nanoseconds processing each exit
 - `vcpu_run_duration_ns` — nanoseconds in KVM_RUN
 
 **Block device metrics** (recorded on virtio-blk I/O, not yet active):
+
 - `blk_requests_total{op=read|write|flush}` — request count by operation
 - `blk_bytes_total{direction=read|write}` — bytes transferred
 - `blk_request_duration_ns` — nanoseconds per request
 
 **Process metrics** (recorded by 1Hz maintenance thread):
+
 - `vmm_rss_bytes` — resident memory
 - `vmm_open_fds` — open file descriptors
 - `vmm_uptime_seconds` — VMM uptime
@@ -158,7 +162,7 @@ Alternatively, edit the dashboard in Grafana's UI, export the JSON, and update b
 
 ## File Structure
 
-```
+```text
 deploy/
   grafana/
     rondo-vmm-dashboard.json    # Dashboard JSON (source of truth)

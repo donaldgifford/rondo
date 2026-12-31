@@ -268,7 +268,7 @@ impl ConsolidationEngine {
     ///
     /// # Arguments
     ///
-    /// * `rings` - Ring buffers indexed by [schema_index][tier_index]
+    /// * `rings` - Ring buffers indexed by `[schema_index][tier_index]`
     ///
     /// # Returns
     ///
@@ -315,7 +315,7 @@ impl ConsolidationEngine {
     ///
     /// # Arguments
     ///
-    /// * `rings` - Ring buffers indexed by [schema_index][tier_index]
+    /// * `rings` - Ring buffers indexed by `[schema_index][tier_index]`
     /// * `schema` - The schema configuration
     /// * `schema_index` - Index of the schema to process
     /// * `source_tier_index` - Index of the source (higher resolution) tier

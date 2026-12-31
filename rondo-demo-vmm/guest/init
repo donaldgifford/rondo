@@ -9,11 +9,30 @@ mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev
 
-# Load virtio kernel modules (ignore errors for built-in modules)
-for mod in virtio virtio_ring virtio_mmio virtio_blk; do
-    if [ -f "/lib/modules/${mod}.ko" ]; then
-        insmod "/lib/modules/${mod}.ko" 2>/dev/null || true
-    fi
+# The VMM announces its virtio-mmio device on the kernel command line
+# (virtio_mmio.device=...). The kernel applies that itself only when the
+# driver is built in; insmod must be handed it as a module parameter.
+MMIO_PARAMS=""
+for param in $(cat /proc/cmdline); do
+    case "$param" in
+        virtio_mmio.device=*)
+            MMIO_PARAMS="${MMIO_PARAMS} device=${param#virtio_mmio.device=}"
+            ;;
+    esac
+done
+
+# Load virtio kernel modules (ignore errors for built-in modules). Two passes:
+# which of virtio and virtio_ring needs the other depends on the kernel
+# version, and whichever fails the first time loads the second.
+for pass in 1 2; do
+    for mod in virtio virtio_ring virtio_mmio virtio_blk; do
+        if [ -f "/lib/modules/${mod}.ko" ]; then
+            params=""
+            [ "$mod" = virtio_mmio ] && params="${MMIO_PARAMS}"
+            # shellcheck disable=SC2086 # zero or more separate parameters
+            insmod "/lib/modules/${mod}.ko" ${params} 2>/dev/null || true
+        fi
+    done
 done
 
 # Parse workload_duration from kernel command line
