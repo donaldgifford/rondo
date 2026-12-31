@@ -85,4 +85,5 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Bump MSRV check to 1.93
 - Move to Rust 1.101 and declare a 1.88 minimum in every crate
 - Replace the Makefile with a justfile and run CI through it
+- Set the minimum Rust version to 1.100, the same as naos
 
