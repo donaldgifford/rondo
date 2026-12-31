@@ -58,6 +58,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add remote-write troubleshooting to deploy README
 - Check off tasks 4.4, 4.7 and Phase 4 acceptance in IMPLEMENTATION.md
 - Add Benchmark B results from 10/50/100 VM scale test
+- Describe the just and mise setup, add CONTRIBUTING and SECURITY
 
 ### Performance
 
@@ -80,4 +81,6 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Update deny.toml for cargo-deny 0.19 and pin path dep versions
 - Bump MSRV to 1.93
 - Bump MSRV check to 1.93
+- Move to Rust 1.101 and declare a 1.88 minimum in every crate
+- Replace the Makefile with a justfile and run CI through it
 
