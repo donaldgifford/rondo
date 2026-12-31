@@ -19,12 +19,12 @@ There are two, and they are separate:
 - The **development toolchain** is pinned in `mise.toml` (currently 1.101).
   Renovate proposes bumps. A new clippy may need a small fix-up.
 - The **minimum supported Rust version** is `rust-version` in the root
-  `Cargo.toml` (currently 1.88). Every crate inherits it with
+  `Cargo.toml` (currently 1.100, the same as naos). Every crate inherits it with
   `rust-version.workspace = true`. CI builds with exactly that version on
   every pull request, and `just msrv` does the same locally.
 
-Other projects embed rondo, so the minimum is raised deliberately: only when
-a language feature or a dependency needs it, in its own commit, and with a
+naos embeds rondo and checks its own minimum, so rondo's must stay at or
+below naos's: raise naos first, then rondo, in its own commit and with a
 minor-version bump. The workspace uses resolver 3, so `cargo update` prefers
 dependency versions that still build on the minimum.
 

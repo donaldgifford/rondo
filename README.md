@@ -130,7 +130,7 @@ See [docs/architecture.md](docs/architecture.md) for the full architecture overv
 
 ## Minimum Rust version
 
-rondo builds on Rust 1.88 and later. The minimum is `rust-version` in the
+rondo builds on Rust 1.100 and later. The minimum is `rust-version` in the
 root `Cargo.toml`, every crate inherits it, and CI checks it on each pull
 request. Raising it is a minor-version change.
 

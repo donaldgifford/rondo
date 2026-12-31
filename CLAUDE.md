@@ -65,7 +65,7 @@ The storage engine is built around these core abstractions (see `docs/MVP.md` fo
 
 ## Coding Standards
 
-- **Edition**: Rust 2024. MSRV 1.88 (`rust-version` in the root `Cargo.toml`; CI checks it on every PR, and consumers such as naos depend on it, so do not use newer std APIs or raise it casually). Development toolchain: 1.101 (`mise.toml`)
+- **Edition**: Rust 2024. MSRV 1.100, matching naos (`rust-version` in the root `Cargo.toml`; CI checks it on every PR, and consumers such as naos depend on it, so do not use newer std APIs or raise it casually). Development toolchain: 1.101 (`mise.toml`)
 - **Line width**: 100 characters (rustfmt.toml)
 - **Unsafe**: All unsafe blocks must have `// SAFETY:` comments (`undocumented_unsafe_blocks = "deny"`). Unsafe ops in unsafe fns are denied.
 - **Docs**: `missing_docs` is warned — all public items need doc comments

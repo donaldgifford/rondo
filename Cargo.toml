@@ -10,10 +10,9 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/donaldgifford/rondo"
 # Minimum supported Rust version. This is separate from the development
 # toolchain pinned in mise.toml; the MSRV job in CI reads this value and
-# checks it on every pull request. 1.88 is the oldest release the code is
-# verified on. Consumers embed rondo (naos is at 1.100), so raise it only
-# when a feature or a dependency needs it.
-rust-version = "1.88"
+# checks it on every pull request. It matches naos, the consumer that embeds
+# rondo, and must stay at or below naos's own minimum: raise naos first.
+rust-version = "1.100"
 
 [workspace.lints.clippy]
 # Correctness
