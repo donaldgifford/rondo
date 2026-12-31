@@ -40,6 +40,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(test)* Widen tier cascade test data range and fix TOML formatting
 - *(vmm)* Fix clippy lints for Rust 1.93 (manual_range_contains, collapsible_if)
 - *(vmm)* Fix clippy lints in block device (cast_possible_truncation, collapsible_if)
+- Avoid a pipefail race in labels.sh that newer shellcheck flags
 
 ### Refactor
 
