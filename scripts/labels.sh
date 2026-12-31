@@ -199,7 +199,7 @@ label_exists() {
   local label="$1"
   local existing_labels="$2"
 
-  echo "$existing_labels" | grep -q "^${label}$"
+  grep -q "^${label}$" <<<"$existing_labels"
 }
 
 create_label() {
