@@ -128,8 +128,12 @@ fn main() -> Result<()> {
     let cpu_slab_path = temp_dir.path().join("cpu_metrics.slab");
     let memory_slab_path = temp_dir.path().join("memory_metrics.slab");
 
+    // A writable slab needs the writer lease of its directory.
+    let lease = rondo::lease::WriterLease::acquire(temp_dir.path())?;
+
     let mut cpu_slab = Slab::create(
         &cpu_slab_path,
+        &lease,
         cpu_schema.stable_hash(),
         3600, // 1 hour of 1-second samples
         cpu_schema.max_series,
@@ -138,6 +142,7 @@ fn main() -> Result<()> {
 
     let mut memory_slab = Slab::create(
         &memory_slab_path,
+        &lease,
         memory_schema.stable_hash(),
         1440, // 2 hours of 5-second samples
         memory_schema.max_series,

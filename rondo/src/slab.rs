@@ -65,13 +65,16 @@ compile_error!(
 
 use std::fs::OpenOptions;
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use memmap2::{Mmap, MmapMut};
 
 use crate::error::{Result, SlabIoError};
+use crate::lease::WriterLease;
 
 /// Magic bytes identifying a Rondo slab file.
 const SLAB_MAGIC: [u8; 4] = *b"RNDO";
@@ -103,7 +106,7 @@ const VALUE_SIZE: usize = 8;
 
 /// Byte offsets of the header fields. These are the file format.
 ///
-/// Fields are written once when the slab is created, except the three marked
+/// Fields are written once when the slab is created, except those marked
 /// mutable, which the writer changes while readers load them.
 mod field {
     /// `[u8; 4]`: the magic bytes.
@@ -124,8 +127,14 @@ mod field {
     pub(super) const SERIES_COUNT: usize = 36;
     /// `u64`, mutable: the write sequence, odd while a slot is being changed.
     pub(super) const WRITE_SEQ: usize = 40;
-    // Bytes 48..64 are reserved and zero.
+    /// `u32`, mutable: the slot the write in progress is changing. Means
+    /// something only while the write sequence is odd.
+    pub(super) const PENDING_SLOT: usize = 48;
+    // Bytes 52..64 are reserved and zero.
 }
+
+/// Value of the pending slot field in a slab that has never been written.
+const NO_PENDING_SLOT: u32 = u32::MAX;
 
 /// Loads a `u32` from a mapping that another process may be writing.
 ///
@@ -388,11 +397,20 @@ impl SlabRef<'_> {
         unsafe { load_u32(self.base, field::SERIES_COUNT) }
     }
 
-    /// Loads the write sequence.
+    /// Loads the write sequence: odd while a write is in progress.
     #[inline]
-    fn write_seq(&self) -> u64 {
+    #[must_use]
+    pub fn write_seq(&self) -> u64 {
         // SAFETY: The header is inside the mapping and the field is aligned.
         unsafe { load_u64(self.base, field::WRITE_SEQ) }
+    }
+
+    /// Loads the pending slot: the slot the write in progress is changing.
+    /// It means something only while [`SlabRef::write_seq`] is odd.
+    #[must_use]
+    pub fn pending_slot(&self) -> u32 {
+        // SAFETY: The header is inside the mapping and the field is aligned.
+        unsafe { load_u32(self.base, field::PENDING_SLOT) }
     }
 
     /// Reads a slot's timestamp. `slot_index` must be below `slot_count`.
@@ -418,51 +436,43 @@ impl SlabRef<'_> {
     }
 
     /// Reads a slot's timestamp and one series' value so that the two belong
-    /// to the same write, when another process may be writing.
+    /// to the same committed write, when another process may be writing.
     ///
-    /// The write sequence is loaded before and after. If it was odd or
-    /// changed, the read is tried again, up to a limit. Two ways out of the
-    /// limit: a sequence that stays odd and never moves means the writer is
-    /// stopped inside a write (or died there), so the slot is returned as it
-    /// is, since waiting cannot improve it; a sequence that keeps moving
-    /// returns [`SlotRead::Contended`].
+    /// The write sequence is loaded before and after. The pair is returned
+    /// only if both loads gave the same even number: then no write was in
+    /// progress at either load and none completed in between, so the pair is
+    /// what the last committed write left. Otherwise the read is tried again,
+    /// 64 times in all, and then given up as
+    /// [`SlotRead::Contended`].
+    ///
+    /// A sequence that stays odd is also `Contended`. It does not show that
+    /// the writer is gone: a writer that was descheduled inside a batch looks
+    /// the same, and the slot may hold part of that batch. Nothing
+    /// uncommitted is ever returned.
     ///
     /// # Ordering
     ///
     /// The loads themselves carry no ordering. The fence after the first
     /// sequence load keeps the data loads from being moved before it, and the
     /// fence before the second keeps them from being moved after it. The
-    /// writer's side is in [`Slab::begin_write`] and [`Slab::end_write`].
+    /// writer's side is in [`Slab::begin_write`].
     #[must_use]
     pub fn read_slot(&self, slot_index: u32, series_column: u32) -> SlotRead {
-        let mut stalled_at = None;
-        let mut last = (0, f64::NAN);
-        for attempt in 0..READ_RETRIES {
+        for _ in 0..READ_RETRIES {
             let before = self.write_seq();
             fence(Ordering::Acquire);
-            last = (
-                self.read_timestamp(slot_index),
-                self.read_value(slot_index, series_column),
-            );
+            let timestamp = self.read_timestamp(slot_index);
+            let value = self.read_value(slot_index, series_column);
             fence(Ordering::Acquire);
             let after = self.write_seq();
 
             if before == after && before & 1 == 0 {
-                return SlotRead::Value(last.0, last.1);
-            }
-            if before == after && (attempt == 0 || stalled_at == Some(before)) {
-                stalled_at = Some(before);
-            } else {
-                stalled_at = None;
+                return SlotRead::Value(timestamp, value);
             }
             std::hint::spin_loop();
         }
 
-        if stalled_at.is_some() {
-            SlotRead::Value(last.0, last.1)
-        } else {
-            SlotRead::Contended
-        }
+        SlotRead::Contended
     }
 
     /// Whether nothing has been written yet.
@@ -585,6 +595,10 @@ impl SlabView {
 /// Memory-mapped slab file for storing time-series data, mapped read-write
 /// by the one process that owns the store.
 ///
+/// A writable slab can only be had with the [`WriterLease`] of its directory,
+/// and keeps the lease alive. Slot data can only be changed through
+/// [`Slab::begin_write`], which is the publication protocol readers rely on.
+///
 /// Every method that changes the slab takes `&mut self`, and every method
 /// that takes `&self` only loads, so the compiler's own `Send` and `Sync` for
 /// the fields are right and no manual implementation is needed.
@@ -601,9 +615,29 @@ pub struct Slab {
     /// The write sequence, as last stored to the header. Kept here so that a
     /// write stores it without loading it first.
     write_seq: u64,
+    /// The lease that makes this the slab's only writer. Dropped after the
+    /// mapping, which is declared first.
+    _lease: Arc<WriterLease>,
 }
 
+/// A point at which recovery can be cut short, for tests that stand in for
+/// a process ending in the middle of it. Returns `false` to stop.
+type RecoveryGate<'a> = &'a mut dyn FnMut() -> bool;
+
 impl Slab {
+    /// Checks that `lease` covers `path`.
+    fn check_lease(path: &Path, lease: &WriterLease) -> Result<()> {
+        if lease.covers(path) {
+            Ok(())
+        } else {
+            Err(SlabIoError::NotCoveredByLease {
+                path: path.display().to_string(),
+                lease_dir: lease.dir().display().to_string(),
+            }
+            .into())
+        }
+    }
+
     /// Creates a new slab file with the specified parameters.
     ///
     /// The file must not exist. An existing slab is never truncated or
@@ -611,16 +645,18 @@ impl Slab {
     ///
     /// # Errors
     ///
-    /// Returns an error if the path exists, or if the file cannot be
-    /// created, sized or mapped.
+    /// Returns an error if `lease` does not cover `path`, if the path
+    /// exists, or if the file cannot be created, sized or mapped.
     pub fn create<P: AsRef<Path>>(
         path: P,
+        lease: &Arc<WriterLease>,
         schema_hash: u64,
         slot_count: u32,
         max_series: u32,
         interval_ns: u64,
     ) -> Result<Self> {
         let path = path.as_ref();
+        Self::check_lease(path, lease)?;
         let path_str = path.to_string_lossy().to_string();
         let write_failed = |source| SlabIoError::WriteFailed {
             path: path_str.clone(),
@@ -656,6 +692,7 @@ impl Slab {
             layout,
             path: path_str,
             write_seq: 0,
+            _lease: Arc::clone(lease),
         };
         slab.initialize();
         Ok(slab)
@@ -665,46 +702,90 @@ impl Slab {
     /// file which is only partly initialized is not taken for a slab.
     fn initialize(&mut self) {
         let geometry = self.geometry;
-        self.cell_u64(field::SCHEMA_HASH)
-            .store(geometry.schema_hash, Ordering::Relaxed);
-        self.cell_u32(field::SLOT_COUNT)
-            .store(geometry.slot_count, Ordering::Relaxed);
-        self.cell_u32(field::MAX_SERIES)
-            .store(geometry.max_series, Ordering::Relaxed);
-        self.cell_u64(field::INTERVAL_NS)
-            .store(geometry.interval_ns, Ordering::Relaxed);
+        self.store_header_u64(field::SCHEMA_HASH, geometry.schema_hash, Ordering::Relaxed);
+        self.store_header_u32(field::SLOT_COUNT, geometry.slot_count, Ordering::Relaxed);
+        self.store_header_u32(field::MAX_SERIES, geometry.max_series, Ordering::Relaxed);
+        self.store_header_u64(field::INTERVAL_NS, geometry.interval_ns, Ordering::Relaxed);
+        self.store_header_u32(field::PENDING_SLOT, NO_PENDING_SLOT, Ordering::Relaxed);
         // The cursor, series count and write sequence start at zero, which a
         // new file already holds.
 
         for series_id in 0..geometry.max_series {
-            let offset = self.layout.directory_offset(series_id);
-            self.cell_u32(offset).store(u32::MAX, Ordering::Relaxed);
+            self.set_series_column(series_id, u32::MAX);
         }
 
         // Timestamps start at zero, which a new file already holds. Values
         // start as NaN.
-        let nan_bits = f64::NAN.to_bits();
         for series_column in 0..geometry.max_series {
             for slot_index in 0..geometry.slot_count {
-                let offset = self.layout.value_offset(slot_index, series_column);
-                self.cell_u64(offset).store(nan_bits, Ordering::Relaxed);
+                // SAFETY: Both indices are below the slab's own limits.
+                unsafe { self.store_value(slot_index, series_column, f64::NAN) };
             }
         }
 
-        self.cell_u32(field::VERSION)
-            .store(SLAB_VERSION, Ordering::Relaxed);
-        self.cell_u32(field::MAGIC)
-            .store(u32::from_ne_bytes(SLAB_MAGIC), Ordering::Release);
+        self.store_header_u32(field::VERSION, SLAB_VERSION, Ordering::Relaxed);
+        self.store_header_u32(
+            field::MAGIC,
+            u32::from_ne_bytes(SLAB_MAGIC),
+            Ordering::Release,
+        );
     }
 
     /// Opens an existing slab file for writing.
     ///
+    /// If the last writer stopped inside a write, the write is undone first:
+    /// see [Recovery](#recovery).
+    ///
+    /// # Recovery
+    ///
+    /// An odd write sequence means a writer stopped between
+    /// [`Slab::begin_write`] and [`SlotWriter::commit`]. The slot it was
+    /// changing may hold part of a write. With the lease held, no writer is
+    /// alive, so the slot cannot change any more.
+    ///
+    /// The slot is taken from the header's pending slot field, which a writer
+    /// stores before it makes the sequence odd and leaves alone until the
+    /// sequence is even again. It is never inferred from the cursor: a write
+    /// goes to the slot its timestamp names, which after a gap in time is
+    /// not next to the cursor.
+    ///
+    /// Recovery then, in this order:
+    ///
+    /// 1. sets every value of that slot to NaN and its timestamp to 0, so
+    ///    the slot reads as never written;
+    /// 2. sets the cursor to the slot with the newest timestamp left, or to
+    ///    0 if none is left;
+    /// 3. makes the sequence even.
+    ///
+    /// The pending slot and the odd sequence are untouched until step 3, and
+    /// steps 1 and 2 give the same result however often they are run. A
+    /// recovery that is itself interrupted is therefore simply run again by
+    /// the next writer to open the slab.
+    ///
+    /// What is lost is the whole interrupted row: the write that was in
+    /// progress, and any values already committed to the same slot for the
+    /// same interval. Nothing in the file says which of the slot's values
+    /// are which.
+    ///
+    /// This covers a process that stops. It is not a claim about power loss:
+    /// nothing here orders writes to disk.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be opened read-write, is not a
-    /// slab, or has a size its header does not imply.
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
+    /// Returns an error if `lease` does not cover `path`, or if the file
+    /// cannot be opened read-write, is not a slab, or has a size its header
+    /// does not imply. Returns [`SlabIoError::RecoveryRequired`] if the
+    /// sequence is odd and the pending slot field does not name a slot of
+    /// this slab; the file is then left exactly as it was.
+    pub fn open<P: AsRef<Path>>(path: P, lease: &Arc<WriterLease>) -> Result<Self> {
+        let mut slab = Self::open_unrecovered(path.as_ref(), lease)?;
+        slab.recover(&mut || true)?;
+        Ok(slab)
+    }
+
+    /// Maps an existing slab for writing, without looking at its sequence.
+    fn open_unrecovered(path: &Path, lease: &Arc<WriterLease>) -> Result<Self> {
+        Self::check_lease(path, lease)?;
         let path_str = path.to_string_lossy().to_string();
         let read_failed = |source| SlabIoError::ReadFailed {
             path: path_str.clone(),
@@ -725,37 +806,95 @@ impl Slab {
         // SAFETY: The pointer and length are those of the live mapping.
         let (geometry, layout) = unsafe { check_mapping(mmap.as_ptr(), mmap.len(), &path_str)? };
 
-        let mut slab = Self {
+        let write_seq = {
+            // SAFETY: check_mapping found the header inside the mapping.
+            unsafe { load_u64(mmap.as_ptr(), field::WRITE_SEQ) }
+        };
+
+        Ok(Self {
             mmap,
             geometry,
             layout,
             path: path_str,
-            write_seq: 0,
-        };
-        slab.adopt_for_writing();
-
-        Ok(slab)
+            write_seq,
+            _lease: Arc::clone(lease),
+        })
     }
 
-    /// Takes over an existing slab as its writer.
+    /// Undoes an interrupted write, if there is one. See [`Slab::open`].
     ///
-    /// A sequence left odd means the last writer stopped inside a write. It
-    /// is made even, so that readers stop treating the slot as in progress.
-    fn adopt_for_writing(&mut self) {
-        self.write_seq = self.view().write_seq();
-        if self.write_seq & 1 == 1 {
-            self.end_write();
+    /// `gate` is asked before every store. Production passes one that always
+    /// says yes; a test passes one that says no at some point, which leaves
+    /// the slab as a process ending there would.
+    fn recover(&mut self, gate: RecoveryGate<'_>) -> Result<()> {
+        if self.write_seq & 1 == 0 {
+            return Ok(());
         }
+
+        let pending = self.view().pending_slot();
+        if pending >= self.geometry.slot_count {
+            return Err(SlabIoError::RecoveryRequired {
+                path: self.path.clone(),
+                reason: format!(
+                    "a write was in progress (sequence {}), but the pending slot field holds                      {pending}, which is not one of the slab's {} slots",
+                    self.write_seq, self.geometry.slot_count
+                ),
+            }
+            .into());
+        }
+
+        if self.invalidate_slot(pending, gate) && self.rebuild_cursor(gate) && gate() {
+            self.publish();
+        }
+        Ok(())
+    }
+
+    /// Makes a slot read as never written: every value NaN, timestamp 0.
+    /// Returns `false` if the gate stopped it.
+    fn invalidate_slot(&mut self, slot_index: u32, gate: RecoveryGate<'_>) -> bool {
+        assert!(slot_index < self.geometry.slot_count);
+        for series_column in 0..self.geometry.max_series {
+            if !gate() {
+                return false;
+            }
+            // SAFETY: The slot was checked above and the column is below
+            // max_series.
+            unsafe { self.store_value(slot_index, series_column, f64::NAN) };
+        }
+        if !gate() {
+            return false;
+        }
+        // SAFETY: The slot was checked above.
+        unsafe { self.store_timestamp(slot_index, 0) };
+        true
+    }
+
+    /// Points the cursor at the slot with the newest timestamp, or at slot 0
+    /// if no slot holds data. Returns `false` if the gate stopped it.
+    fn rebuild_cursor(&mut self, gate: RecoveryGate<'_>) -> bool {
+        let view = self.view();
+        let newest = (0..self.geometry.slot_count)
+            .map(|slot_index| (view.read_timestamp(slot_index), slot_index))
+            .filter(|&(timestamp, _)| timestamp != 0)
+            .max()
+            .map_or(0, |(_, slot_index)| slot_index);
+        if !gate() {
+            return false;
+        }
+        self.store_header_u32(field::WRITE_CURSOR, newest, Ordering::Relaxed);
+        true
     }
 
     /// The `u32` at `offset`, as an atomic to store through.
     ///
-    /// Callers pass the offset of a `u32` header field or of a series
-    /// directory entry.
+    /// # Safety
+    ///
+    /// `offset` must be the offset of a `u32` header field or of a series
+    /// directory entry of this slab: 4-byte aligned and inside the mapping.
     #[inline]
-    fn cell_u32(&mut self, offset: usize) -> &AtomicU32 {
-        assert!(offset.is_multiple_of(4) && offset + 4 <= self.mmap.len());
-        // SAFETY: The assertion puts the whole u32 inside the mapping and the
+    unsafe fn cell_u32(&mut self, offset: usize) -> &AtomicU32 {
+        debug_assert!(offset.is_multiple_of(4) && offset + 4 <= self.mmap.len());
+        // SAFETY: The caller puts the whole u32 inside the mapping, and the
         // page-aligned base makes it 4-byte aligned. The mapping is
         // read-write, so it is valid for the reads and writes `from_ptr`
         // requires, for as long as `self` is borrowed.
@@ -764,37 +903,98 @@ impl Slab {
 
     /// The `u64` at `offset`, as an atomic to store through.
     ///
-    /// Callers pass the offset of a `u64` header field, a timestamp or a
-    /// value.
+    /// # Safety
+    ///
+    /// `offset` must be the offset of a `u64` header field, a timestamp or a
+    /// value of this slab: 8-byte aligned and inside the mapping.
     #[inline]
-    fn cell_u64(&mut self, offset: usize) -> &AtomicU64 {
-        assert!(offset.is_multiple_of(8) && offset + 8 <= self.mmap.len());
+    unsafe fn cell_u64(&mut self, offset: usize) -> &AtomicU64 {
+        debug_assert!(offset.is_multiple_of(8) && offset + 8 <= self.mmap.len());
         // SAFETY: As in cell_u32, for an 8-byte aligned u64.
         unsafe { AtomicU64::from_ptr(self.mmap.as_mut_ptr().add(offset).cast()) }
     }
 
-    /// Marks the start of a change to the slab that a reader in another
-    /// process must not see half of. Pair with [`Slab::end_write`].
-    ///
-    /// The sequence becomes odd. The fence keeps the stores that follow from
-    /// becoming visible before it on machines that reorder stores.
+    /// Stores a `u32` header field.
     #[inline]
-    pub fn begin_write(&mut self) {
-        self.write_seq = self.write_seq.wrapping_add(1);
-        let seq = self.write_seq;
-        self.cell_u64(field::WRITE_SEQ)
-            .store(seq, Ordering::Relaxed);
-        fence(Ordering::Release);
+    fn store_header_u32(&mut self, offset: usize, value: u32, ordering: Ordering) {
+        const { assert!(HEADER_SIZE == 64) };
+        assert!(offset.is_multiple_of(4) && offset + 4 <= HEADER_SIZE);
+        // SAFETY: The assertion puts the field inside the header, which every
+        // mapped slab has: check_mapping and create both guarantee it.
+        unsafe { self.cell_u32(offset) }.store(value, ordering);
     }
 
-    /// Marks the end of a change started with [`Slab::begin_write`]. The
-    /// sequence becomes even again, after everything stored since.
+    /// Stores a `u64` header field.
     #[inline]
-    pub fn end_write(&mut self) {
+    fn store_header_u64(&mut self, offset: usize, value: u64, ordering: Ordering) {
+        assert!(offset.is_multiple_of(8) && offset + 8 <= HEADER_SIZE);
+        // SAFETY: As in store_header_u32.
+        unsafe { self.cell_u64(offset) }.store(value, ordering);
+    }
+
+    /// Starts a change to one slot. Nothing of it is visible to a reader in
+    /// another process until [`SlotWriter::commit`].
+    ///
+    /// This is the only way to change a slot's timestamp or values, or the
+    /// cursor. Check everything that can be refused (values, columns, the
+    /// timestamp) before calling it: once it returns, the slot is marked as
+    /// being written.
+    ///
+    /// # Protocol
+    ///
+    /// In this order:
+    ///
+    /// 1. `pending_slot` is stored: the slot about to change.
+    /// 2. `write_seq` is stored, odd. A fence follows, so that no store to
+    ///    the slot can become visible before it.
+    /// 3. The [`SlotWriter`] stores timestamp, values and cursor.
+    /// 4. [`SlotWriter::commit`] stores `write_seq`, even, with release
+    ///    ordering: everything in step 3 is visible before it.
+    ///
+    /// A reader that loads the same even sequence before and after reading
+    /// the slot therefore read it entirely before step 2 or entirely after
+    /// step 4 ([`SlabRef::read_slot`]).
+    ///
+    /// For a process that stops, the stores it had executed stay in the
+    /// shared pages. Step 1 comes before step 2 in the program, so whenever
+    /// the sequence is found odd, the pending slot is the slot of that
+    /// write. Nothing stores to the pending slot while the sequence is odd.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlabIoError::InvalidSlot`] if `slot_index` is not below the
+    /// slot count. Nothing is changed.
+    #[inline]
+    pub fn begin_write(&mut self, slot_index: u32) -> Result<SlotWriter<'_>> {
+        if slot_index >= self.geometry.slot_count {
+            return Err(SlabIoError::InvalidSlot {
+                slot: slot_index,
+                slot_count: self.geometry.slot_count,
+            }
+            .into());
+        }
+        // An abandoned SlotWriter repairs the slab when it is dropped, so the
+        // sequence is even whenever `&mut self` is free again.
+        debug_assert!(self.write_seq & 1 == 0);
+
+        self.store_header_u32(field::PENDING_SLOT, slot_index, Ordering::Relaxed);
         self.write_seq = self.write_seq.wrapping_add(1);
-        let seq = self.write_seq;
-        self.cell_u64(field::WRITE_SEQ)
-            .store(seq, Ordering::Release);
+        self.store_header_u64(field::WRITE_SEQ, self.write_seq, Ordering::Relaxed);
+        fence(Ordering::Release);
+
+        Ok(SlotWriter {
+            slab: self,
+            slot_index,
+        })
+    }
+
+    /// Makes the write sequence even: everything stored since it went odd
+    /// becomes what readers see.
+    #[inline]
+    fn publish(&mut self) {
+        debug_assert!(self.write_seq & 1 == 1);
+        self.write_seq = self.write_seq.wrapping_add(1);
+        self.store_header_u64(field::WRITE_SEQ, self.write_seq, Ordering::Release);
     }
 
     /// Returns a view for reading the slab.
@@ -839,29 +1039,46 @@ impl Slab {
         self.view().write_cursor()
     }
 
-    /// Updates the write cursor position.
-    pub fn set_write_cursor(&mut self, pos: u32) {
-        self.cell_u32(field::WRITE_CURSOR)
-            .store(pos, Ordering::Relaxed);
-    }
-
     /// Returns the number of registered series.
     pub fn series_count(&self) -> u32 {
         self.view().series_count()
     }
 
     /// Updates the number of registered series.
-    pub fn set_series_count(&mut self, count: u32) {
-        self.cell_u32(field::SERIES_COUNT)
-            .store(count, Ordering::Relaxed);
+    pub(crate) fn set_series_count(&mut self, count: u32) {
+        self.store_header_u32(field::SERIES_COUNT, count, Ordering::Relaxed);
     }
 
-    /// Writes a timestamp to the specified slot.
+    /// Stores a slot's timestamp. Only inside a write.
+    ///
+    /// # Safety
     ///
     /// `slot_index` must be below `slot_count`.
-    pub fn write_timestamp(&mut self, slot_index: u32, timestamp: u64) {
+    #[inline]
+    unsafe fn store_timestamp(&mut self, slot_index: u32, timestamp: u64) {
+        debug_assert!(slot_index < self.geometry.slot_count);
         let offset = self.layout.timestamp_offset(slot_index);
-        self.cell_u64(offset).store(timestamp, Ordering::Relaxed);
+        // SAFETY: For an in-bounds slot the offset is an entry of the
+        // timestamp column, which the layout puts inside the mapping on an
+        // 8-byte boundary.
+        unsafe { self.cell_u64(offset) }.store(timestamp, Ordering::Relaxed);
+    }
+
+    /// Stores one series' value in a slot. Only inside a write.
+    ///
+    /// # Safety
+    ///
+    /// `slot_index` must be below `slot_count` and `series_column` below
+    /// `max_series`.
+    #[inline]
+    unsafe fn store_value(&mut self, slot_index: u32, series_column: u32, value: f64) {
+        debug_assert!(slot_index < self.geometry.slot_count);
+        debug_assert!(series_column < self.geometry.max_series);
+        let offset = self.layout.value_offset(slot_index, series_column);
+        // SAFETY: For in-bounds indices the offset is an entry of a value
+        // column, which the layout puts inside the mapping on an 8-byte
+        // boundary.
+        unsafe { self.cell_u64(offset) }.store(value.to_bits(), Ordering::Relaxed);
     }
 
     /// Reads a timestamp from the specified slot: 0 if it was never written.
@@ -871,35 +1088,12 @@ impl Slab {
         self.view().read_timestamp(slot_index)
     }
 
-    /// Writes a value to the specified slot and series column.
-    ///
-    /// Both indices must be in bounds.
-    pub fn write_value(&mut self, slot_index: u32, series_column: u32, value: f64) {
-        let offset = self.layout.value_offset(slot_index, series_column);
-        self.cell_u64(offset)
-            .store(value.to_bits(), Ordering::Relaxed);
-    }
-
     /// Reads a value from the specified slot and series column: NaN if it
     /// was never written.
     ///
     /// Both indices must be in bounds.
     pub fn read_value(&self, slot_index: u32, series_column: u32) -> f64 {
         self.view().read_value(slot_index, series_column)
-    }
-
-    /// Resets the first `columns` value columns of a slot to NaN.
-    ///
-    /// A ring buffer calls this when a slot is reused for a new interval, so
-    /// that a series which is not written this time does not keep the value
-    /// it held one lap earlier.
-    ///
-    /// `slot_index` must be below `slot_count` and `columns` at most
-    /// `max_series`.
-    pub fn clear_slot(&mut self, slot_index: u32, columns: u32) {
-        for series_column in 0..columns {
-            self.write_value(slot_index, series_column, f64::NAN);
-        }
     }
 
     /// Gets the column for a series from the series directory.
@@ -919,9 +1113,12 @@ impl Slab {
     /// Sets the column for a series in the series directory.
     ///
     /// `series_id` must be below `max_series`.
-    pub fn set_series_column(&mut self, series_id: u32, column: u32) {
+    pub(crate) fn set_series_column(&mut self, series_id: u32, column: u32) {
+        assert!(series_id < self.geometry.max_series);
         let offset = self.layout.directory_offset(series_id);
-        self.cell_u32(offset).store(column, Ordering::Relaxed);
+        // SAFETY: series_id is below max_series, so the entry is inside the
+        // series directory, which is inside the mapping and 4-byte aligned.
+        unsafe { self.cell_u32(offset) }.store(column, Ordering::Relaxed);
     }
 
     /// Syncs the memory-mapped data to disk.
@@ -942,6 +1139,156 @@ impl Slab {
     /// Returns the path to the slab file.
     pub fn path(&self) -> &str {
         &self.path
+    }
+}
+
+/// Unpublished stores, for tests of the layout that predate the write
+/// protocol. Bounds are checked here.
+#[cfg(test)]
+impl Slab {
+    fn write_timestamp(&mut self, slot_index: u32, timestamp: u64) {
+        assert!(slot_index < self.geometry.slot_count);
+        // SAFETY: The slot was checked.
+        unsafe { self.store_timestamp(slot_index, timestamp) };
+    }
+
+    fn write_value(&mut self, slot_index: u32, series_column: u32, value: f64) {
+        assert!(slot_index < self.geometry.slot_count);
+        assert!(series_column < self.geometry.max_series);
+        // SAFETY: Both indices were checked.
+        unsafe { self.store_value(slot_index, series_column, value) };
+    }
+
+    fn set_write_cursor(&mut self, pos: u32) {
+        self.store_header_u32(field::WRITE_CURSOR, pos, Ordering::Relaxed);
+    }
+}
+
+/// A change to one slot that is in progress, from [`Slab::begin_write`].
+///
+/// While it exists the slab's write sequence is odd, and readers in other
+/// processes report the slab's points as contended instead of reading them.
+/// [`SlotWriter::commit`] publishes the change.
+///
+/// Dropping it without committing abandons the change: the slot is made to
+/// read as never written, exactly as recovery does after a process stops
+/// ([`Slab::open`]), and the sequence is made even. A change is never
+/// published half done.
+#[derive(Debug)]
+pub struct SlotWriter<'a> {
+    slab: &'a mut Slab,
+    slot_index: u32,
+}
+
+impl SlotWriter<'_> {
+    /// The slot being changed.
+    #[must_use]
+    pub fn slot_index(&self) -> u32 {
+        self.slot_index
+    }
+
+    /// Resets the first `columns` values of the slot to NaN.
+    ///
+    /// A ring buffer does this when a slot is reused for a new interval, so
+    /// that a series which is not written this time does not keep the value
+    /// it held one lap earlier.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `columns` is more than the slab's `max_series`.
+    #[inline]
+    pub fn clear(&mut self, columns: u32) {
+        assert!(columns <= self.slab.geometry.max_series);
+        for series_column in 0..columns {
+            // SAFETY: begin_write checked the slot, and the column is below
+            // max_series by the assertion.
+            unsafe {
+                self.slab
+                    .store_value(self.slot_index, series_column, f64::NAN);
+            }
+        }
+    }
+
+    /// Sets the slot's timestamp.
+    #[inline]
+    pub fn set_timestamp(&mut self, timestamp: u64) {
+        // SAFETY: begin_write checked the slot.
+        unsafe { self.slab.store_timestamp(self.slot_index, timestamp) };
+    }
+
+    /// Sets one series' value in the slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `series_column` is not below the slab's `max_series`.
+    #[inline]
+    pub fn set_value(&mut self, series_column: u32, value: f64) {
+        assert!(series_column < self.slab.geometry.max_series);
+        // SAFETY: begin_write checked the slot, and the assertion the column.
+        unsafe {
+            self.slab.store_value(self.slot_index, series_column, value);
+        }
+    }
+
+    /// Makes this slot the cursor: the newest write.
+    #[inline]
+    pub fn make_newest(&mut self) {
+        self.slab
+            .store_header_u32(field::WRITE_CURSOR, self.slot_index, Ordering::Relaxed);
+    }
+
+    /// Publishes the change.
+    #[inline]
+    pub fn commit(self) {
+        let mut this = ManuallyDrop::new(self);
+        this.slab.publish();
+    }
+}
+
+impl Drop for SlotWriter<'_> {
+    /// Abandons the change. See the type's documentation.
+    fn drop(&mut self) {
+        let gate: RecoveryGate<'_> = &mut || true;
+        if self.slab.invalidate_slot(self.slot_index, gate) && self.slab.rebuild_cursor(gate) {
+            self.slab.publish();
+        }
+    }
+}
+
+/// Shortcuts for tests that want a slab without a store around it.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::Path;
+
+    use super::Slab;
+    use crate::error::Result;
+    use crate::lease::WriterLease;
+
+    /// Creates a slab, taking the lease of the directory it is in. The lease
+    /// lives as long as the slab, so two slabs of one directory cannot be
+    /// made this way at the same time.
+    pub(crate) fn create<P: AsRef<Path>>(
+        path: P,
+        schema_hash: u64,
+        slot_count: u32,
+        max_series: u32,
+        interval_ns: u64,
+    ) -> Result<Slab> {
+        let lease = WriterLease::acquire(path.as_ref().parent().unwrap())?;
+        Slab::create(
+            path,
+            &lease,
+            schema_hash,
+            slot_count,
+            max_series,
+            interval_ns,
+        )
+    }
+
+    /// Opens a slab for writing, taking the lease of the directory it is in.
+    pub(crate) fn open<P: AsRef<Path>>(path: P) -> Result<Slab> {
+        let lease = WriterLease::acquire(path.as_ref().parent().unwrap())?;
+        Slab::open(path, &lease)
     }
 }
 
@@ -979,7 +1326,7 @@ mod tests {
         let slab_path = temp_dir.path().join("test.slab");
 
         // Create a new slab
-        let slab = Slab::create(
+        let slab = testing::create(
             &slab_path,
             0x1234567890abcdef,
             100,           // 100 slots
@@ -998,7 +1345,7 @@ mod tests {
         drop(slab);
 
         // Reopen the slab
-        let slab = Slab::open(&slab_path).unwrap();
+        let slab = testing::open(&slab_path).unwrap();
 
         assert_eq!(slab.schema_hash(), 0x1234567890abcdef);
         assert_eq!(slab.slot_count(), 100);
@@ -1013,7 +1360,8 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let slab_path = temp_dir.path().join("test.slab");
 
-        let mut slab = Slab::create(&slab_path, 0x1234567890abcdef, 100, 5, 1_000_000_000).unwrap();
+        let mut slab =
+            testing::create(&slab_path, 0x1234567890abcdef, 100, 5, 1_000_000_000).unwrap();
 
         // Update cursor and series count
         slab.set_write_cursor(42);
@@ -1025,7 +1373,7 @@ mod tests {
         drop(slab);
 
         // Verify persistence
-        let slab = Slab::open(&slab_path).unwrap();
+        let slab = testing::open(&slab_path).unwrap();
         assert_eq!(slab.write_cursor(), 42);
         assert_eq!(slab.series_count(), 3);
     }
@@ -1035,7 +1383,8 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let slab_path = temp_dir.path().join("test.slab");
 
-        let mut slab = Slab::create(&slab_path, 0x1234567890abcdef, 100, 5, 1_000_000_000).unwrap();
+        let mut slab =
+            testing::create(&slab_path, 0x1234567890abcdef, 100, 5, 1_000_000_000).unwrap();
 
         // Initially timestamps should be zero
         assert_eq!(slab.read_timestamp(0), 0);
@@ -1063,7 +1412,8 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let slab_path = temp_dir.path().join("test.slab");
 
-        let mut slab = Slab::create(&slab_path, 0x1234567890abcdef, 100, 5, 1_000_000_000).unwrap();
+        let mut slab =
+            testing::create(&slab_path, 0x1234567890abcdef, 100, 5, 1_000_000_000).unwrap();
 
         // Initially values should be NaN
         assert!(slab.read_value(0, 0).is_nan());
@@ -1091,7 +1441,8 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let slab_path = temp_dir.path().join("test.slab");
 
-        let mut slab = Slab::create(&slab_path, 0x1234567890abcdef, 100, 5, 1_000_000_000).unwrap();
+        let mut slab =
+            testing::create(&slab_path, 0x1234567890abcdef, 100, 5, 1_000_000_000).unwrap();
 
         // Initially no series registered
         assert_eq!(slab.get_series_column(0), None);
@@ -1122,7 +1473,7 @@ mod tests {
         invalid_header[0..4].copy_from_slice(b"BAD\0");
         fs::write(&slab_path, invalid_header).unwrap();
 
-        let result = Slab::open(&slab_path);
+        let result = testing::open(&slab_path);
         assert!(result.is_err());
         assert!(
             result
@@ -1140,7 +1491,7 @@ mod tests {
         // Create a file that's too small
         fs::write(&slab_path, b"small").unwrap();
 
-        let result = Slab::open(&slab_path);
+        let result = testing::open(&slab_path);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("file too small"));
     }
@@ -1173,11 +1524,11 @@ mod tests {
     fn test_header_bytes_on_disk() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("bytes.slab");
-        let mut slab = Slab::create(&path, 0x1122_3344_5566_7788, 10, 3, 1_000_000_000).unwrap();
-        slab.set_write_cursor(7);
+        let mut slab = testing::create(&path, 0x1122_3344_5566_7788, 10, 3, 1_000_000_000).unwrap();
+        let mut slot = slab.begin_write(7).unwrap();
+        slot.make_newest();
+        slot.commit();
         slab.set_series_count(2);
-        slab.begin_write();
-        slab.end_write();
         drop(slab);
 
         let bytes = std::fs::read(&path).unwrap();
@@ -1192,7 +1543,8 @@ mod tests {
         assert_eq!(u32_at(32), 7);
         assert_eq!(u32_at(36), 2);
         assert_eq!(u64_at(40), 2);
-        assert!(bytes[48..64].iter().all(|&b| b == 0));
+        assert_eq!(u32_at(48), 7, "the pending slot stays after the commit");
+        assert!(bytes[52..64].iter().all(|&b| b == 0));
         // Directory: three empty entries, then 4 bytes of padding.
         assert!(bytes[64..76].iter().all(|&b| b == 0xff));
         assert!(bytes[76..80].iter().all(|&b| b == 0));
@@ -1202,12 +1554,15 @@ mod tests {
     fn test_create_refuses_an_existing_file() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("twice.slab");
-        let mut slab = Slab::create(&path, 1, 10, 4, 1_000_000_000).unwrap();
+        let mut slab = testing::create(&path, 1, 10, 4, 1_000_000_000).unwrap();
         slab.write_timestamp(3, 42);
         let view = SlabView::open(&path).unwrap();
 
-        // A second create must not truncate the file under the mapping.
-        assert!(Slab::create(&path, 1, 10, 4, 1_000_000_000).is_err());
+        // A second create must not truncate the file under the mapping. The
+        // first writer is gone, so the refusal is about the file.
+        drop(slab);
+        let error = testing::create(&path, 1, 10, 4, 1_000_000_000).unwrap_err();
+        assert!(error.to_string().contains("File exists"), "{error}");
         assert_eq!(view.view().read_timestamp(3), 42);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 64 + 16 + 80 + 320);
     }
@@ -1217,10 +1572,10 @@ mod tests {
         // What a crash during create leaves: the right size, no magic yet.
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("partial.slab");
-        drop(Slab::create(&path, 1, 10, 4, 1_000_000_000).unwrap());
+        drop(testing::create(&path, 1, 10, 4, 1_000_000_000).unwrap());
         patch_header(&path, field::MAGIC, &[0; 4]);
 
-        assert!(Slab::open(&path).is_err());
+        assert!(testing::open(&path).is_err());
         assert!(SlabView::open(&path).is_err());
     }
 
@@ -1228,16 +1583,16 @@ mod tests {
     fn test_read_only_view_loads_everything_a_writer_stores() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("view.slab");
-        let mut slab = Slab::create(&path, 9, 10, 3, 1_000_000_000).unwrap();
+        let mut slab = testing::create(&path, 9, 10, 3, 1_000_000_000).unwrap();
         let view = SlabView::open(&path).unwrap();
         assert_eq!(view.view().geometry(), slab.geometry());
 
         // Stored after the view was mapped, through the writer's atomics.
-        slab.begin_write();
-        slab.write_timestamp(9, 77);
-        slab.write_value(9, 2, 2.5);
-        slab.set_write_cursor(9);
-        slab.end_write();
+        let mut slot = slab.begin_write(9).unwrap();
+        slot.set_timestamp(77);
+        slot.set_value(2, 2.5);
+        slot.make_newest();
+        slot.commit();
         slab.set_series_count(3);
 
         let reader = view.view();
@@ -1257,42 +1612,307 @@ mod tests {
         assert_send_sync::<SlabRef<'_>>();
     }
 
+    /// Writes one row through the publication protocol.
+    fn write_row(slab: &mut Slab, slot_index: u32, timestamp: u64, values: &[(u32, f64)]) {
+        let mut slot = slab.begin_write(slot_index).unwrap();
+        slot.set_timestamp(timestamp);
+        for &(column, value) in values {
+            slot.set_value(column, value);
+        }
+        slot.make_newest();
+        slot.commit();
+    }
+
+    /// Ten slots, four columns, rows in slots 0, 1 and 2, cursor at 2.
+    fn three_rows(path: &Path) -> Slab {
+        let mut slab = testing::create(path, 1, 10, 4, 1_000_000_000).unwrap();
+        for slot_index in 0..3u32 {
+            let timestamp = u64::from(slot_index + 1) * 1_000_000_000;
+            write_row(
+                &mut slab,
+                slot_index,
+                timestamp,
+                &[
+                    (0, f64::from(slot_index)),
+                    (1, 10.0 + f64::from(slot_index)),
+                ],
+            );
+        }
+        slab
+    }
+
+    /// Every value a reader can get out of a slab, bit for bit.
+    fn snapshot(path: &Path) -> Vec<u8> {
+        std::fs::read(path).unwrap()
+    }
+
     #[test]
     fn test_write_seq_is_odd_only_inside_a_write() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("seq.slab");
-        let mut slab = Slab::create(&path, 1, 10, 4, 1_000_000_000).unwrap();
+        let mut slab = testing::create(&path, 1, 10, 4, 1_000_000_000).unwrap();
         let view = SlabView::open(&path).unwrap();
-        let seq = |view: &SlabView| view.view().write_seq();
 
-        assert_eq!(seq(&view), 0);
-        slab.begin_write();
-        assert_eq!(seq(&view), 1);
-        slab.write_timestamp(3, 42);
-        slab.write_value(3, 0, 1.5);
-        slab.end_write();
-        assert_eq!(seq(&view), 2);
+        assert_eq!(view.view().write_seq(), 0);
+        assert_eq!(view.view().pending_slot(), NO_PENDING_SLOT);
 
+        let mut slot = slab.begin_write(3).unwrap();
+        assert_eq!(view.view().write_seq(), 1);
+        assert_eq!(view.view().pending_slot(), 3);
+        slot.set_timestamp(42);
+        slot.set_value(0, 1.5);
+        slot.commit();
+
+        assert_eq!(view.view().write_seq(), 2);
         assert_eq!(view.view().read_slot(3, 0), SlotRead::Value(42, 1.5));
     }
 
     #[test]
-    fn test_reader_returns_a_slot_whose_writer_stopped_mid_write() {
+    fn test_begin_write_refuses_a_slot_the_slab_does_not_have() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("stalled.slab");
-        let mut slab = Slab::create(&path, 1, 10, 4, 1_000_000_000).unwrap();
-        slab.write_timestamp(3, 42);
-        slab.write_value(3, 0, 1.5);
-        // The writer stops here, inside a write, and never comes back.
-        slab.begin_write();
+        let path = temp_dir.path().join("bounds.slab");
+        let mut slab = three_rows(&path);
+        let before = snapshot(&path);
+
+        for slot_index in [10, 11, u32::MAX] {
+            assert!(slab.begin_write(slot_index).is_err());
+        }
+        assert_eq!(snapshot(&path), before, "a refused write changes nothing");
+    }
+
+    #[test]
+    fn test_reader_gets_nothing_from_a_writer_paused_inside_a_batch() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("paused.slab");
+        let mut slab = three_rows(&path);
+        let view = SlabView::open(&path).unwrap();
+        assert_eq!(
+            view.view().read_slot(1, 0),
+            SlotRead::Value(2_000_000_000, 1.0)
+        );
+
+        // The writer has stored the new timestamp and one of two values, and
+        // stays there. The sequence does not move, however long a reader
+        // looks.
+        let mut slot = slab.begin_write(7).unwrap();
+        slot.set_timestamp(8_000_000_000);
+        slot.set_value(0, 70.0);
+
+        for slot_index in 0..10 {
+            for column in 0..4 {
+                assert_eq!(
+                    view.view().read_slot(slot_index, column),
+                    SlotRead::Contended,
+                    "slot {slot_index} column {column}"
+                );
+            }
+        }
+
+        // It resumes and commits: the whole row, and only then.
+        slot.set_value(1, 71.0);
+        slot.make_newest();
+        slot.commit();
+        assert_eq!(
+            view.view().read_slot(7, 0),
+            SlotRead::Value(8_000_000_000, 70.0)
+        );
+        assert_eq!(
+            view.view().read_slot(7, 1),
+            SlotRead::Value(8_000_000_000, 71.0)
+        );
+        assert_eq!(
+            view.view().read_slot(1, 0),
+            SlotRead::Value(2_000_000_000, 1.0)
+        );
+    }
+
+    #[test]
+    fn test_an_abandoned_write_leaves_the_slot_unwritten() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("abandoned.slab");
+        let mut slab = three_rows(&path);
+        let before = snapshot(&path);
+
+        let mut slot = slab.begin_write(7).unwrap();
+        slot.set_timestamp(8_000_000_000);
+        slot.set_value(0, 70.0);
+        slot.make_newest();
+        drop(slot);
+
+        let view = slab.view();
+        assert_eq!(view.write_seq(), 2 * 3 + 2, "even again");
+        assert_eq!(view.read_timestamp(7), 0);
+        assert!(view.read_value(7, 0).is_nan());
+        assert_eq!(view.write_cursor(), 2, "back on the newest row left");
+
+        // Apart from the sequence and the pending slot, nothing differs.
+        let mut after = snapshot(&path);
+        after[field::WRITE_SEQ..field::PENDING_SLOT + 4]
+            .copy_from_slice(&before[field::WRITE_SEQ..field::PENDING_SLOT + 4]);
+        assert_eq!(after, before);
+    }
+
+    /// Leaves `slab` as a writer killed inside a write to `slot_index`
+    /// would: sequence odd, pending slot set, part of the row stored.
+    fn interrupt_write(mut slab: Slab, slot_index: u32) {
+        let mut slot = slab.begin_write(slot_index).unwrap();
+        slot.set_timestamp(8_000_000_000);
+        slot.set_value(0, 70.0);
+        slot.make_newest();
+        // Neither committed nor abandoned: the process is gone.
+        std::mem::forget(slot);
+        drop(slab);
+    }
+
+    #[test]
+    fn test_recovery_invalidates_the_pending_slot_and_nothing_else() {
+        // Ten slots, cursor at 2. After a gap of five intervals the next
+        // write goes to slot 7. Slots 2 and 3, by the cursor, have nothing
+        // to do with it.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("skipped.slab");
+        let slab = three_rows(&path);
+        let committed = snapshot(&path);
+        interrupt_write(slab, 7);
 
         let view = SlabView::open(&path).unwrap();
-        assert_eq!(view.view().read_slot(3, 0), SlotRead::Value(42, 1.5));
+        assert_eq!(view.view().write_seq() & 1, 1);
+        assert_eq!(view.view().pending_slot(), 7);
+        assert_eq!(view.view().read_slot(1, 0), SlotRead::Contended);
 
-        // The next writer to open the slab closes the write.
+        let slab = testing::open(&path).unwrap();
+        let reader = view.view();
+        assert_eq!(reader.write_seq() & 1, 0);
+        assert_eq!(reader.write_cursor(), 2);
+        assert!(
+            matches!(reader.read_slot(7, 0), SlotRead::Value(0, value) if value.is_nan()),
+            "slot 7 reads as never written"
+        );
+        for slot_index in 0..3u32 {
+            assert_eq!(
+                reader.read_slot(slot_index, 1),
+                SlotRead::Value(
+                    u64::from(slot_index + 1) * 1_000_000_000,
+                    10.0 + f64::from(slot_index)
+                )
+            );
+        }
         drop(slab);
-        let slab = Slab::open(&path).unwrap();
+
+        // Byte for byte what was committed before the interrupted write,
+        // apart from the sequence and the pending slot.
+        let mut after = snapshot(&path);
+        after[field::WRITE_SEQ..field::PENDING_SLOT + 4]
+            .copy_from_slice(&committed[field::WRITE_SEQ..field::PENDING_SLOT + 4]);
+        assert_eq!(after, committed);
+    }
+
+    #[test]
+    fn test_recovery_of_the_only_row_leaves_an_empty_slab() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("only.slab");
+        let slab = testing::create(&path, 1, 10, 4, 1_000_000_000).unwrap();
+        interrupt_write(slab, 7);
+
+        let slab = testing::open(&path).unwrap();
+        assert_eq!(slab.write_cursor(), 0);
+        assert!(slab.view().is_empty());
         assert_eq!(slab.view().write_seq(), 2);
+    }
+
+    #[test]
+    fn test_recovery_survives_being_interrupted_at_every_step() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let reference = temp_dir.path().join("reference.slab");
+        interrupt_write(three_rows(&reference), 7);
+        drop(testing::open(&reference).unwrap());
+        let recovered = snapshot(&reference);
+        std::fs::remove_file(&reference).unwrap();
+
+        // Four values, the timestamp, the cursor and the sequence: seven
+        // stores. Stop before each of them in turn, then let the next writer
+        // finish the job.
+        for stop_before in 0..7 {
+            let path = temp_dir.path().join(format!("cut_{stop_before}.slab"));
+            interrupt_write(three_rows(&path), 7);
+
+            {
+                let lease = WriterLease::acquire(temp_dir.path()).unwrap();
+                let mut slab = Slab::open_unrecovered(&path, &lease).unwrap();
+                let mut stores = 0;
+                slab.recover(&mut || {
+                    stores += 1;
+                    stores <= stop_before
+                })
+                .unwrap();
+                assert_eq!(stores, stop_before + 1);
+            }
+            let view = SlabView::open(&path).unwrap();
+            assert_eq!(view.view().write_seq() & 1, 1, "cut {stop_before}");
+            assert_eq!(view.view().pending_slot(), 7, "cut {stop_before}");
+            assert_eq!(view.view().read_slot(0, 0), SlotRead::Contended);
+
+            drop(testing::open(&path).unwrap());
+            assert_eq!(snapshot(&path), recovered, "cut {stop_before}");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_recovery_fails_closed_without_a_pending_slot() {
+        for pending in [NO_PENDING_SLOT, 10, 11] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let path = temp_dir.path().join("ambiguous.slab");
+            interrupt_write(three_rows(&path), 7);
+            patch_header(&path, field::PENDING_SLOT, &pending.to_ne_bytes());
+            let before = snapshot(&path);
+
+            let error = testing::open(&path).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    crate::error::RondoError::SlabIo(SlabIoError::RecoveryRequired { .. })
+                ),
+                "{error}"
+            );
+            assert_eq!(snapshot(&path), before, "left exactly as it was");
+
+            // Readers still get nothing uncommitted.
+            let view = SlabView::open(&path).unwrap();
+            assert_eq!(view.view().read_slot(7, 0), SlotRead::Contended);
+            assert_eq!(view.view().read_slot(0, 0), SlotRead::Contended);
+        }
+    }
+
+    #[test]
+    fn test_writable_slab_needs_the_lease_of_its_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("leased.slab");
+        let lease = WriterLease::acquire(temp_dir.path()).unwrap();
+        let other = WriterLease::acquire(other_dir.path()).unwrap();
+
+        let refused = |result: Result<Slab>| {
+            matches!(
+                result,
+                Err(crate::error::RondoError::SlabIo(
+                    SlabIoError::NotCoveredByLease { .. }
+                ))
+            )
+        };
+        assert!(refused(Slab::create(
+            &path,
+            &other,
+            1,
+            10,
+            4,
+            1_000_000_000
+        )));
+        assert!(!path.exists());
+
+        drop(Slab::create(&path, &lease, 1, 10, 4, 1_000_000_000).unwrap());
+        assert!(refused(Slab::open(&path, &other)));
+        Slab::open(&path, &lease).unwrap();
     }
 
     #[test]
@@ -1300,10 +1920,10 @@ mod tests {
         for version in [1, SLAB_VERSION + 1] {
             let temp_dir = tempfile::tempdir().unwrap();
             let path = temp_dir.path().join("other.slab");
-            drop(Slab::create(&path, 1, 10, 4, 1_000_000_000).unwrap());
+            drop(testing::create(&path, 1, 10, 4, 1_000_000_000).unwrap());
             patch_header(&path, VERSION_OFFSET, &version.to_ne_bytes());
 
-            let error = Slab::open(&path).unwrap_err().to_string();
+            let error = testing::open(&path).unwrap_err().to_string();
             assert!(error.contains("created again"), "{error}");
             assert!(SlabView::open(&path).is_err());
         }
@@ -1329,7 +1949,7 @@ mod tests {
     fn test_odd_series_limit_round_trips() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("odd.slab");
-        let mut slab = Slab::create(&path, 1, 10, 3, 1_000_000_000).unwrap();
+        let mut slab = testing::create(&path, 1, 10, 3, 1_000_000_000).unwrap();
         slab.write_timestamp(9, u64::MAX - 1);
         slab.write_value(9, 2, -0.25);
         slab.set_series_column(2, 2);
@@ -1353,7 +1973,7 @@ mod tests {
         // Create slab and write some data
         {
             let mut slab =
-                Slab::create(&slab_path, 0x1234567890abcdef, 10, 3, 1_000_000_000).unwrap();
+                testing::create(&slab_path, 0x1234567890abcdef, 10, 3, 1_000_000_000).unwrap();
 
             slab.set_write_cursor(5);
             slab.set_series_count(2);
@@ -1371,7 +1991,7 @@ mod tests {
 
         // Reopen and verify data
         {
-            let slab = Slab::open(&slab_path).unwrap();
+            let slab = testing::open(&slab_path).unwrap();
 
             assert_eq!(slab.write_cursor(), 5);
             assert_eq!(slab.series_count(), 2);

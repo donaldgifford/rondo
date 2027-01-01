@@ -58,7 +58,8 @@ impl RingBuffer {
     /// use rondo::ring::RingBuffer;
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let slab = Slab::create("data.slab", 0x1234, 3600, 100, 1_000_000_000)?;
+    /// let lease = rondo::lease::WriterLease::acquire(".")?;
+    /// let slab = Slab::create("data.slab", &lease, 0x1234, 3600, 100, 1_000_000_000)?;
     /// let ring = RingBuffer::new(slab);
     /// # Ok(())
     /// # }
@@ -108,8 +109,9 @@ impl RingBuffer {
         (slot_index, interval_index * interval_ns)
     }
 
-    /// Prepares a slot for a write at `timestamp_ns`, in the interval that
-    /// starts at `interval_start_ns`.
+    /// How many columns of a slot have to be reset before a write at
+    /// `timestamp_ns`, in the interval that starts at `interval_start_ns`.
+    /// Zero if none.
     ///
     /// A slot is reused once per lap of the ring. If it still holds another
     /// interval's data, every series column is reset first; otherwise a series
@@ -120,31 +122,26 @@ impl RingBuffer {
     /// timestamp of the write before it, which is how a set of series is
     /// recorded, pays one compare.
     #[inline]
-    fn begin_slot(&mut self, slot_index: u32, timestamp_ns: u64, interval_start_ns: u64) {
+    fn stale_columns(&mut self, slot_index: u32, timestamp_ns: u64, interval_start_ns: u64) -> u32 {
         if timestamp_ns == self.prepared_timestamp_ns {
-            return;
+            return 0;
         }
         self.prepared_timestamp_ns = timestamp_ns;
 
         let existing = self.slab.read_timestamp(slot_index);
         // Never written, or already holding this interval.
         if existing == 0 || existing.wrapping_sub(interval_start_ns) < self.slab.interval_ns() {
-            return;
+            return 0;
         }
-        self.clear_reused_slot(slot_index);
-    }
 
-    /// Resets every series column of a slot that held another interval.
-    fn clear_reused_slot(&mut self, slot_index: u32) {
         // Columns are handed out from 0 as series are registered. A slab
         // driven without a registry reports no series, so clear them all.
         let registered = self.slab.series_count();
-        let columns = if registered == 0 {
+        if registered == 0 {
             self.slab.max_series()
         } else {
             registered
-        };
-        self.slab.clear_slot(slot_index, columns);
+        }
     }
 
     /// Writes a value for a specific series at the given timestamp.
@@ -169,7 +166,8 @@ impl RingBuffer {
     /// # use rondo::ring::RingBuffer;
     /// # use rondo::slab::Slab;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let slab = Slab::create("test.slab", 0x1234, 100, 10, 1_000_000_000)?;
+    /// # let lease = rondo::lease::WriterLease::acquire(".")?;
+    /// # let slab = Slab::create("test.slab", &lease, 0x1234, 100, 10, 1_000_000_000)?;
     /// let mut ring = RingBuffer::new(slab);
     ///
     /// // Write CPU usage at timestamp 1000000000ns (series column 0)
@@ -201,19 +199,22 @@ impl RingBuffer {
         if slot_index < current_cursor && !self.has_wrapped {
             self.has_wrapped = true;
         }
+        // The cursor points to the slot of the newest write.
+        let newest = self.has_wrapped || slot_index >= current_cursor;
+        let stale = self.stale_columns(slot_index, timestamp_ns, interval_start_ns);
 
-        // Write timestamp and value
-        self.slab.begin_write();
-        self.begin_slot(slot_index, timestamp_ns, interval_start_ns);
-        self.slab.write_timestamp(slot_index, timestamp_ns);
-        self.slab.write_value(slot_index, series_column, value);
-
-        // Update cursor if this is the newest write
-        // The cursor should point to the slot with the highest timestamp
-        if self.has_wrapped || slot_index >= current_cursor {
-            self.slab.set_write_cursor(slot_index);
+        // Everything that can be refused has been. From here to the commit a
+        // reader in another process sees none of it.
+        let mut slot = self.slab.begin_write(slot_index)?;
+        if stale != 0 {
+            slot.clear(stale);
         }
-        self.slab.end_write();
+        slot.set_timestamp(timestamp_ns);
+        slot.set_value(series_column, value);
+        if newest {
+            slot.make_newest();
+        }
+        slot.commit();
 
         Ok(())
     }
@@ -238,7 +239,8 @@ impl RingBuffer {
     /// # use rondo::ring::RingBuffer;
     /// # use rondo::slab::Slab;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let slab = Slab::create("test.slab", 0x1234, 100, 10, 1_000_000_000)?;
+    /// # let lease = rondo::lease::WriterLease::acquire(".")?;
+    /// # let slab = Slab::create("test.slab", &lease, 0x1234, 100, 10, 1_000_000_000)?;
     /// let mut ring = RingBuffer::new(slab);
     ///
     /// // Write CPU, memory, and disk usage all at once
@@ -274,22 +276,23 @@ impl RingBuffer {
         if slot_index < current_cursor && !self.has_wrapped {
             self.has_wrapped = true;
         }
+        let newest = self.has_wrapped || slot_index >= current_cursor;
+        let stale = self.stale_columns(slot_index, timestamp_ns, interval_start_ns);
 
-        // Write timestamp once
-        self.slab.begin_write();
-        self.begin_slot(slot_index, timestamp_ns, interval_start_ns);
-        self.slab.write_timestamp(slot_index, timestamp_ns);
-
-        // Write all values
+        // The whole batch was checked above. From here to the commit a
+        // reader in another process sees none of it.
+        let mut slot = self.slab.begin_write(slot_index)?;
+        if stale != 0 {
+            slot.clear(stale);
+        }
+        slot.set_timestamp(timestamp_ns);
         for &(series_column, value) in entries {
-            self.slab.write_value(slot_index, series_column, value);
+            slot.set_value(series_column, value);
         }
-
-        // Update cursor
-        if self.has_wrapped || slot_index >= current_cursor {
-            self.slab.set_write_cursor(slot_index);
+        if newest {
+            slot.make_newest();
         }
-        self.slab.end_write();
+        slot.commit();
 
         Ok(())
     }
@@ -315,7 +318,8 @@ impl RingBuffer {
     /// # use rondo::ring::RingBuffer;
     /// # use rondo::slab::Slab;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let slab = Slab::create("test.slab", 0x1234, 100, 10, 1_000_000_000)?;
+    /// # let lease = rondo::lease::WriterLease::acquire(".")?;
+    /// # let slab = Slab::create("test.slab", &lease, 0x1234, 100, 10, 1_000_000_000)?;
     /// let ring = RingBuffer::new(slab);
     ///
     /// // Read CPU usage from 1 second to 10 seconds
@@ -563,8 +567,14 @@ mod tests {
     fn create_test_ring(slot_count: u32, interval_ns: u64) -> RingBuffer {
         let temp_dir = tempdir().unwrap();
         let slab_path = temp_dir.path().join("test.slab");
-        let slab =
-            Slab::create(slab_path, 0x1234567890abcdef, slot_count, 10, interval_ns).unwrap();
+        let slab = crate::slab::testing::create(
+            slab_path,
+            0x1234567890abcdef,
+            slot_count,
+            10,
+            interval_ns,
+        )
+        .unwrap();
         RingBuffer::new(slab)
     }
 
@@ -876,7 +886,8 @@ mod tests {
 
         // Create ring buffer and write some data
         {
-            let slab = Slab::create(&slab_path, 0x1234, 10, 5, 1_000_000_000).unwrap();
+            let slab =
+                crate::slab::testing::create(&slab_path, 0x1234, 10, 5, 1_000_000_000).unwrap();
             let mut ring = RingBuffer::new(slab);
 
             ring.write(0, 10.0, 1_000_000_000).unwrap();
@@ -885,7 +896,7 @@ mod tests {
 
         // Reopen and verify data
         {
-            let slab = Slab::open(&slab_path).unwrap();
+            let slab = crate::slab::testing::open(&slab_path).unwrap();
             let ring = RingBuffer::new(slab);
 
             let data: Vec<_> = ring.read(0, 0, 10_000_000_000).unwrap().collect();
@@ -903,7 +914,8 @@ mod tests {
 
         // Create ring buffer and cause wraparound
         {
-            let slab = Slab::create(&slab_path, 0x1234, 3, 5, 1_000_000_000).unwrap();
+            let slab =
+                crate::slab::testing::create(&slab_path, 0x1234, 3, 5, 1_000_000_000).unwrap();
             let mut ring = RingBuffer::new(slab);
 
             ring.write(0, 10.0, 1_000_000_000).unwrap(); // slot 1
@@ -916,7 +928,7 @@ mod tests {
 
         // Reopen and verify wrap detection works
         {
-            let slab = Slab::open(&slab_path).unwrap();
+            let slab = crate::slab::testing::open(&slab_path).unwrap();
             let ring = RingBuffer::new(slab);
 
             assert!(ring.has_wrapped());

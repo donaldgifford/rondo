@@ -73,11 +73,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::consolidate::ConsolidationEngine;
 use crate::error::{QueryError, Result, StoreError};
+use crate::lease::WriterLease;
 use crate::query::{QueryResult, analyze_coverage, select_tier};
 use crate::ring::RingBuffer;
 use crate::schema::SchemaConfig;
@@ -113,6 +115,9 @@ pub struct Store {
     registry: SeriesRegistry,
     /// Ring buffers indexed by `[schema_index][tier_index]`.
     rings: Vec<Vec<RingBuffer>>,
+    /// The lease that makes this the store's only writer. Each slab holds a
+    /// clone; the lock is released when the store and its slabs are gone.
+    _lease: Arc<WriterLease>,
 }
 
 /// Metadata about a single tier in the store.
@@ -199,21 +204,32 @@ impl Store {
             schema.validate()?;
         }
 
-        if path.exists() {
-            Self::open_with_schemas(path, schemas)
-        } else {
-            Self::create_new(path, schemas)
-        }
-    }
-
-    /// Creates a new store directory with initial files.
-    fn create_new(path: PathBuf, schemas: Vec<SchemaConfig>) -> Result<Self> {
-        // Create main directory
+        // The directory has to exist to hold the lock file. Creating it is
+        // harmless if another writer turns out to own the store.
         fs::create_dir_all(&path).map_err(|e| StoreError::DirectoryAccess {
             path: path.display().to_string(),
             source: e,
         })?;
 
+        // Nothing below is decided or changed without the lease: whether the
+        // store exists, and every slab that is created, opened or repaired.
+        let lease = WriterLease::acquire(&path)?;
+
+        // meta.json is written last when a store is created, so it is there
+        // exactly when the store is complete.
+        if path.join(METADATA_FILE).exists() {
+            Self::open_with_schemas(path, schemas, lease)
+        } else {
+            Self::create_new(path, schemas, lease)
+        }
+    }
+
+    /// Creates a new store. The caller holds the lease.
+    fn create_new(
+        path: PathBuf,
+        schemas: Vec<SchemaConfig>,
+        lease: Arc<WriterLease>,
+    ) -> Result<Self> {
         // Create schema directories
         for (schema_index, _) in schemas.iter().enumerate() {
             let schema_dir = path.join(format!("schema_{}", schema_index));
@@ -222,27 +238,6 @@ impl Store {
                 source: e,
             })?;
         }
-
-        // Write metadata file
-        let metadata = StoreMetadata {
-            version: METADATA_VERSION,
-            schemas: schemas
-                .iter()
-                .map(|config| SchemaWithHash {
-                    hash: config.stable_hash(),
-                    config: config.clone(),
-                })
-                .collect(),
-        };
-
-        let metadata_path = path.join(METADATA_FILE);
-        let metadata_json =
-            serde_json::to_string_pretty(&metadata).map_err(StoreError::MetadataSerialize)?;
-
-        fs::write(&metadata_path, metadata_json).map_err(|e| StoreError::DirectoryAccess {
-            path: metadata_path.display().to_string(),
-            source: e,
-        })?;
 
         // Create slab files for each schema×tier combination
         let mut rings = Vec::with_capacity(schemas.len());
@@ -261,8 +256,24 @@ impl Store {
                 // Duration nanos fit in u64 for practical intervals
                 let interval_ns = tier.interval.as_nanos() as u64;
 
+                // No meta.json means an earlier attempt to create this store
+                // did not finish, and no reader can have opened it. What it
+                // left is removed, not truncated.
+                match fs::remove_file(&slab_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(StoreError::DirectoryAccess {
+                            path: slab_path.display().to_string(),
+                            source: e,
+                        }
+                        .into());
+                    }
+                }
+
                 let slab = Slab::create(
                     slab_path,
+                    &lease,
                     schema.stable_hash(),
                     slot_count,
                     schema.max_series,
@@ -282,11 +293,34 @@ impl Store {
         let series_index_path = path.join(SERIES_INDEX_FILE);
         registry.save(&series_index_path)?;
 
+        // Last, and by rename: the store exists for others from here on.
+        let metadata = StoreMetadata {
+            version: METADATA_VERSION,
+            schemas: schemas
+                .iter()
+                .map(|config| SchemaWithHash {
+                    hash: config.stable_hash(),
+                    config: config.clone(),
+                })
+                .collect(),
+        };
+        let metadata_path = path.join(METADATA_FILE);
+        let metadata_temp = path.join(format!("{METADATA_FILE}.tmp"));
+        let metadata_json =
+            serde_json::to_string_pretty(&metadata).map_err(StoreError::MetadataSerialize)?;
+        fs::write(&metadata_temp, metadata_json)
+            .and_then(|()| fs::rename(&metadata_temp, &metadata_path))
+            .map_err(|e| StoreError::DirectoryAccess {
+                path: metadata_path.display().to_string(),
+                source: e,
+            })?;
+
         Ok(Self {
             path,
             schemas,
             registry,
             rings,
+            _lease: lease,
         })
     }
 
@@ -321,8 +355,12 @@ impl Store {
     /// ```
     pub fn open_existing<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        // Fails here, before anything is created, if there is no store.
+        Self::read_schemas(&path)?;
+
+        let lease = WriterLease::acquire(&path)?;
         let (schemas, hashes) = Self::read_schemas(&path)?;
-        Self::open_slabs(path, schemas, &hashes)
+        Self::open_slabs(path, schemas, &hashes, lease)
     }
 
     /// Reads the schemas an existing store records, and the hash of each.
@@ -361,7 +399,11 @@ impl Store {
     }
 
     /// Opens an existing store directory, checking it against `schemas`.
-    fn open_with_schemas(path: PathBuf, schemas: Vec<SchemaConfig>) -> Result<Self> {
+    fn open_with_schemas(
+        path: PathBuf,
+        schemas: Vec<SchemaConfig>,
+        lease: Arc<WriterLease>,
+    ) -> Result<Self> {
         let metadata = Self::read_metadata(&path)?;
 
         // Validate schema count matches
@@ -402,14 +444,19 @@ impl Store {
         }
 
         let hashes: Vec<u64> = metadata.schemas.iter().map(|stored| stored.hash).collect();
-        Self::open_slabs(path, schemas, &hashes)
+        Self::open_slabs(path, schemas, &hashes, lease)
     }
 
     /// Opens the slab files and series index of an existing store.
     ///
     /// `hashes` are the schema hashes recorded in `meta.json`, one per
     /// schema; each slab must carry its schema's.
-    fn open_slabs(path: PathBuf, schemas: Vec<SchemaConfig>, hashes: &[u64]) -> Result<Self> {
+    fn open_slabs(
+        path: PathBuf,
+        schemas: Vec<SchemaConfig>,
+        hashes: &[u64],
+        lease: Arc<WriterLease>,
+    ) -> Result<Self> {
         // Open existing slab files
         let mut rings = Vec::with_capacity(schemas.len());
 
@@ -421,7 +468,7 @@ impl Store {
                     .join(format!("schema_{}", schema_index))
                     .join(format!("tier_{}.slab", tier_index));
 
-                let slab = Slab::open(&slab_path)?;
+                let slab = Slab::open(&slab_path, &lease)?;
                 if slab.schema_hash() != hashes[schema_index] {
                     return Err(StoreError::CorruptedMetadata {
                         reason: format!(
@@ -453,6 +500,7 @@ impl Store {
             schemas,
             registry,
             rings,
+            _lease: lease,
         })
     }
 
@@ -1244,6 +1292,110 @@ mod tests {
             result.unwrap_err(),
             crate::error::RondoError::Store(StoreError::CorruptedMetadata { .. })
         ));
+    }
+
+    fn is_writer_active(error: &crate::error::RondoError) -> bool {
+        matches!(
+            error,
+            crate::error::RondoError::Store(StoreError::WriterAlreadyActive { .. })
+        )
+    }
+
+    #[test]
+    fn test_a_second_writer_is_refused_while_the_first_lives() {
+        let temp_dir = tempdir().unwrap();
+        let store_path = temp_dir.path().join("store");
+        let schemas = create_test_schemas();
+        let base = 1_640_000_000_000_000_000u64;
+
+        let mut first = Store::open(&store_path, schemas.clone()).unwrap();
+        let handle = first
+            .register("cpu.usage", &[("type".to_string(), "cpu".to_string())])
+            .unwrap();
+        first.record(handle, 1.0, base).unwrap();
+
+        // Both ways in, with and without schemas.
+        let error = Store::open(&store_path, schemas.clone()).unwrap_err();
+        assert!(is_writer_active(&error), "{error}");
+        let error = Store::open_existing(&store_path).unwrap_err();
+        assert!(is_writer_active(&error), "{error}");
+
+        // The refused writers changed nothing, and the first still works.
+        first.record(handle, 2.0, base + 1_000_000_000).unwrap();
+        assert_eq!(first.query(handle, 0, 1, u64::MAX).unwrap().count(), 2);
+
+        // Readers are never refused.
+        let reader = crate::reader::StoreReader::open(&store_path).unwrap();
+        assert_eq!(reader.query(handle, 0, 1, u64::MAX).unwrap().count(), 2);
+
+        // The lease goes with the writer.
+        drop(first);
+        let again = Store::open_existing(&store_path).unwrap();
+        assert_eq!(again.query(handle, 0, 1, u64::MAX).unwrap().count(), 2);
+        drop(reader);
+    }
+
+    #[test]
+    fn test_open_existing_creates_nothing_in_a_directory_without_a_store() {
+        let temp_dir = tempdir().unwrap();
+        let empty = temp_dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+
+        assert!(Store::open_existing(&empty).is_err());
+        assert_eq!(fs::read_dir(&empty).unwrap().count(), 0, "not even a lock");
+    }
+
+    #[test]
+    fn test_open_finishes_a_store_whose_creation_stopped_half_way() {
+        let temp_dir = tempdir().unwrap();
+        let store_path = temp_dir.path().join("store");
+        let schemas = create_test_schemas();
+
+        // What a writer killed during creation leaves: everything but
+        // meta.json, which is written last.
+        drop(Store::open(&store_path, schemas.clone()).unwrap());
+        fs::remove_file(store_path.join(METADATA_FILE)).unwrap();
+        let leftover = store_path.join("schema_0").join("tier_0.slab");
+        let old_inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&leftover).unwrap().ino()
+        };
+
+        // Not a store yet, for a reader or for open_existing.
+        assert!(crate::reader::StoreReader::open(&store_path).is_err());
+        assert!(Store::open_existing(&store_path).is_err());
+
+        let mut store = Store::open(&store_path, schemas).unwrap();
+        assert!(store_path.join(METADATA_FILE).exists());
+        let new_inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&leftover).unwrap().ino()
+        };
+        assert_ne!(old_inode, new_inode, "replaced, not truncated in place");
+
+        let handle = store
+            .register("cpu.usage", &[("type".to_string(), "cpu".to_string())])
+            .unwrap();
+        store
+            .record(handle, 1.0, 1_640_000_000_000_000_000)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_metadata_is_the_last_file_written() {
+        let temp_dir = tempdir().unwrap();
+        let store_path = temp_dir.path().join("store");
+        drop(Store::open(&store_path, create_test_schemas()).unwrap());
+
+        let modified = |name: &str| {
+            fs::metadata(store_path.join(name))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        assert!(modified(METADATA_FILE) >= modified(SERIES_INDEX_FILE));
+        assert!(modified(METADATA_FILE) >= modified("schema_1/tier_0.slab"));
+        assert!(!store_path.join(format!("{METADATA_FILE}.tmp")).exists());
     }
 
     #[test]

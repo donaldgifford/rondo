@@ -535,7 +535,6 @@ impl ConsolidationEngine {
 mod tests {
     use super::*;
     use crate::schema::{LabelMatcher, TierConfig};
-    use crate::slab::Slab;
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -566,6 +565,8 @@ mod tests {
 
     fn create_test_rings(temp_dir: &tempfile::TempDir, schema: &SchemaConfig) -> Vec<RingBuffer> {
         let mut rings = Vec::new();
+        // One lease for the directory, shared by its slabs, as a store does.
+        let lease = crate::lease::WriterLease::acquire(temp_dir.path()).unwrap();
 
         for (tier_index, tier) in schema.tiers.iter().enumerate() {
             let slab_path = temp_dir.path().join(format!("tier_{}.slab", tier_index));
@@ -577,8 +578,9 @@ mod tests {
             #[allow(clippy::cast_possible_truncation)]
             let interval_ns = tier.interval.as_nanos() as u64;
 
-            let slab = Slab::create(
+            let slab = crate::slab::Slab::create(
                 slab_path,
+                &lease,
                 0x1234567890abcdef,
                 slot_count,
                 schema.max_series,

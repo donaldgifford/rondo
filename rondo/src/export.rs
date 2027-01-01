@@ -240,7 +240,6 @@ pub(crate) fn drain_tier(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slab::Slab;
     use tempfile::tempdir;
 
     fn create_test_ring(
@@ -249,8 +248,14 @@ mod tests {
         interval_ns: u64,
     ) -> RingBuffer {
         let slab_path = temp_dir.join("test.slab");
-        let slab =
-            Slab::create(slab_path, 0x1234567890abcdef, slot_count, 10, interval_ns).unwrap();
+        let slab = crate::slab::testing::create(
+            slab_path,
+            0x1234567890abcdef,
+            slot_count,
+            10,
+            interval_ns,
+        )
+        .unwrap();
         RingBuffer::new(slab)
     }
 
