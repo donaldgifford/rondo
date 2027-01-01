@@ -29,6 +29,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(remote-write)* Add --external-labels and scale benchmark remote-write
 - *(vmm)* Redesign scale dashboard for fleet-level storytelling
 - *(vmm)* Run the demo guest locally, on NixOS as well as Debian
+- *(slab)* [**breaking**] Let a second process read a store safely
 
 ### Bug Fixes
 
@@ -61,6 +62,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Check off tasks 4.4, 4.7 and Phase 4 acceptance in IMPLEMENTATION.md
 - Add Benchmark B results from 10/50/100 VM scale test
 - Describe the just and mise setup, add CONTRIBUTING and SECURITY
+- Add investigations into cross-process readers and slab access
 
 ### Performance
 
