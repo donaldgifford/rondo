@@ -1,0 +1,394 @@
+//! The slab and ring code, run over plain memory instead of a mapped file.
+//!
+//! These tests exist for Miri (`just miri`), which checks every load and
+//! store for alignment, bounds, initialization and pointer validity, and
+//! which cannot map a file. The slab's bytes are in a `Vec<u64>`; everything
+//! else is the code a real store runs: the same layout arithmetic, the same
+//! loads and atomic stores, the same write protocol and the same recovery.
+//!
+//! They also run in the ordinary test suite, where they are just tests.
+//!
+//! What they cannot show is two processes. A load in one process while
+//! another stores is outside what Miri models; see "How the bytes are
+//! accessed" in [`crate::slab`].
+
+use crate::error::{RondoError, SlabIoError};
+use crate::ring::{RingBuffer, RingIterator};
+use crate::slab::{Geometry, Slab, SlotRead};
+
+const SECOND: u64 = 1_000_000_000;
+const BASE: u64 = 1_640_000_000 * SECOND;
+
+fn shape(slot_count: u32, max_series: u32) -> Geometry {
+    Geometry {
+        schema_hash: 0x5eed,
+        slot_count,
+        max_series,
+        interval_ns: SECOND,
+    }
+}
+
+fn reopen(slab: &Slab) -> Slab {
+    Slab::memory_open(slab.memory_words(), &mut || true).unwrap()
+}
+
+/// A value that says which slot and column it belongs to.
+fn marker(slot: u32, column: u32) -> f64 {
+    f64::from(slot * 100 + column)
+}
+
+/// Every cell of every shape, through every way of reaching it. Odd column
+/// counts are the ones whose series directory needs padding to keep the
+/// data 8-byte aligned.
+#[test]
+fn every_cell_of_every_shape_is_stored_and_loaded_in_place() {
+    for slot_count in [1, 2, 3, 8] {
+        for max_series in 1..=9 {
+            let mut slab = Slab::memory_create(shape(slot_count, max_series)).unwrap();
+            assert_eq!(slab.geometry(), shape(slot_count, max_series));
+            assert_eq!(slab.view().pending_slot(), u32::MAX);
+
+            // New: no timestamps, every value NaN, an empty directory.
+            for slot in 0..slot_count {
+                assert_eq!(slab.read_timestamp(slot), 0);
+                for column in 0..max_series {
+                    assert!(slab.read_value(slot, column).is_nan());
+                }
+            }
+            for series_id in 0..=max_series {
+                assert_eq!(slab.get_series_column(series_id), None);
+            }
+
+            // The directory, whole.
+            let columns: Vec<u32> = (0..max_series).rev().collect();
+            slab.set_series_directory(&columns).unwrap();
+            assert_eq!(slab.series_count(), max_series);
+            for series_id in 0..max_series {
+                assert_eq!(
+                    slab.view().series_column(series_id),
+                    Some(max_series - 1 - series_id)
+                );
+            }
+
+            // Every cell, the last slot and the last column included.
+            for slot in 0..slot_count {
+                let mut writer = slab.begin_write(slot).unwrap();
+                writer.clear(max_series);
+                writer.set_timestamp(BASE + u64::from(slot));
+                for column in 0..max_series {
+                    writer.set_value(column, marker(slot, column));
+                }
+                writer.make_newest();
+                writer.commit();
+            }
+            assert_eq!(slab.write_cursor(), slot_count - 1);
+
+            let check = |slab: &Slab| {
+                let view = slab.view();
+                assert_eq!(view.write_seq(), u64::from(slot_count) * 2);
+                view.check_live("(memory)").unwrap();
+                for slot in 0..slot_count {
+                    assert_eq!(view.read_timestamp(slot), BASE + u64::from(slot));
+                    for column in 0..max_series {
+                        let expected = marker(slot, column);
+                        assert_eq!(view.read_value(slot, column).to_bits(), expected.to_bits());
+                        assert_eq!(
+                            view.read_slot(slot, column),
+                            SlotRead::Value(BASE + u64::from(slot), expected)
+                        );
+                    }
+                }
+                assert_eq!(
+                    view.newest_timestamp(),
+                    Some(BASE + u64::from(slot_count) - 1)
+                );
+                assert_eq!(view.oldest_timestamp(), Some(BASE));
+            };
+            check(&slab);
+            // The same bytes, taken for a slab again.
+            check(&reopen(&slab));
+        }
+    }
+}
+
+#[test]
+fn a_ring_writes_wraps_clears_and_reads_within_its_slab() {
+    for max_series in [1, 2, 3, 5] {
+        let slab = Slab::memory_create(shape(4, max_series)).unwrap();
+        let mut ring = RingBuffer::new(slab);
+        let last = max_series - 1;
+
+        // Three laps with every column, one write at a time and as batches.
+        for i in 0..12u32 {
+            let at = BASE + u64::from(i) * SECOND;
+            if i % 2 == 0 {
+                for column in 0..max_series {
+                    ring.write(column, marker(i, column), at).unwrap();
+                }
+            } else {
+                let entries: Vec<_> = (0..max_series).map(|c| (c, marker(i, c))).collect();
+                ring.write_batch(&entries, at).unwrap();
+            }
+        }
+        assert!(ring.has_wrapped());
+        for column in 0..max_series {
+            let points: Vec<_> = ring.read(column, 1, u64::MAX).unwrap().collect();
+            let expected: Vec<_> = (8..12u32)
+                .map(|i| (BASE + u64::from(i) * SECOND, marker(i, column)))
+                .collect();
+            assert_eq!(points, expected);
+
+            // As a reader in another process would go over it.
+            let live = RingIterator::live(ring.slab().view(), column, 1, u64::MAX).unwrap();
+            assert_eq!(live.collect::<Vec<_>>(), expected);
+        }
+
+        // A lap with the first column alone clears the rest of each slot.
+        for i in 12..16u32 {
+            ring.write(0, 1.0, BASE + u64::from(i) * SECOND).unwrap();
+        }
+        assert_eq!(ring.read(0, 1, u64::MAX).unwrap().count(), 4);
+        if last > 0 {
+            assert_eq!(ring.read(last, 1, u64::MAX).unwrap().count(), 0);
+        }
+
+        // One past the last column, and the largest there is.
+        let before = ring.slab().memory_words();
+        for column in [max_series, u32::MAX] {
+            let at = BASE + 16 * SECOND;
+            assert!(ring.write(column, 1.0, at).is_err());
+            assert!(ring.write_batch(&[(0, 1.0), (column, 2.0)], at).is_err());
+            assert!(ring.read(column, 1, u64::MAX).is_err());
+            assert!(RingIterator::live(ring.slab().view(), column, 1, u64::MAX).is_err());
+        }
+        assert_eq!(
+            ring.slab().memory_words(),
+            before,
+            "a refused write stores nothing"
+        );
+    }
+}
+
+#[test]
+fn a_ring_of_one_slot_holds_the_newest_row() {
+    let mut ring = RingBuffer::new(Slab::memory_create(shape(1, 3)).unwrap());
+    for i in 0..5u32 {
+        let entries = [(0, marker(i, 0)), (2, marker(i, 2))];
+        ring.write_batch(&entries, BASE + u64::from(i) * SECOND)
+            .unwrap();
+    }
+    let at = BASE + 4 * SECOND;
+    assert_eq!(
+        ring.read(0, 1, u64::MAX).unwrap().collect::<Vec<_>>(),
+        vec![(at, marker(4, 0))]
+    );
+    assert_eq!(ring.read(1, 1, u64::MAX).unwrap().count(), 0);
+    assert_eq!(ring.oldest_timestamp(), Some(at));
+    assert_eq!(ring.newest_timestamp(), Some(at));
+}
+
+/// Rows in slots 0, 1 and 2 of ten; four columns.
+fn three_rows() -> Slab {
+    let mut slab = Slab::memory_create(shape(10, 4)).unwrap();
+    slab.set_series_directory(&[0, 1, 2]).unwrap();
+    for slot in 0..3 {
+        let mut writer = slab.begin_write(slot).unwrap();
+        writer.set_timestamp(BASE + u64::from(slot) * SECOND);
+        for column in 0..3 {
+            writer.set_value(column, marker(slot, column));
+        }
+        writer.make_newest();
+        writer.commit();
+    }
+    slab
+}
+
+/// The words of a slab without its sequence and pending slot (bytes 40 to
+/// 52): the part a finished write to another slot leaves alone.
+fn settled(mut words: Vec<u64>) -> Vec<u64> {
+    words[5] = 0;
+    words[6] &= if cfg!(target_endian = "little") {
+        0xffff_ffff_0000_0000
+    } else {
+        0x0000_0000_ffff_ffff
+    };
+    words
+}
+
+/// The bytes a process leaves if it stops with a row to `slot` half stored.
+fn stopped_in(slab: &mut Slab, slot: u32) -> Vec<u64> {
+    let mut writer = slab.begin_write(slot).unwrap();
+    writer.clear(3);
+    writer.set_timestamp(BASE + u64::from(slot) * SECOND);
+    writer.set_value(0, 70.0);
+    // A process that stops runs no destructor.
+    std::mem::forget(writer);
+    slab.memory_words()
+}
+
+#[test]
+fn an_abandoned_write_is_undone_in_place() {
+    let mut slab = three_rows();
+    let before = settled(slab.memory_words());
+
+    let mut writer = slab.begin_write(7).unwrap();
+    writer.clear(3);
+    writer.set_timestamp(BASE + 7 * SECOND);
+    writer.set_value(1, 71.0);
+    assert_eq!(writer.slot_index(), 7);
+    drop(writer);
+
+    assert_eq!(slab.view().write_seq() & 1, 0);
+    assert_eq!(slab.write_cursor(), 2);
+    assert_eq!(settled(slab.memory_words()), before);
+}
+
+#[test]
+fn recovery_undoes_the_pending_slot_wherever_it_is_stopped() {
+    for pending in [7, 0, 2, 9] {
+        let mut slab = three_rows();
+        let interrupted = stopped_in(&mut slab, pending);
+
+        // What a whole recovery leaves.
+        let recovered = Slab::memory_open(interrupted.clone(), &mut || true).unwrap();
+        assert_eq!(recovered.view().write_seq() & 1, 0);
+        assert_eq!(recovered.read_timestamp(pending), 0);
+        for column in 0..4 {
+            assert!(recovered.read_value(pending, column).is_nan());
+        }
+        // The cursor is the newest row that is left: slot 2, or slot 1 if
+        // slot 2 is the one that was lost.
+        assert_eq!(recovered.write_cursor(), if pending == 2 { 1 } else { 2 });
+        let expected = recovered.memory_words();
+
+        // Stopped before each of its stores in turn, then run again.
+        let mut stops = 0;
+        for stop_at in 0.. {
+            let mut stores = 0;
+            let mut gate = || {
+                stores += 1;
+                stores <= stop_at
+            };
+            let partial = Slab::memory_open(interrupted.clone(), &mut gate).unwrap();
+            if partial.view().write_seq() & 1 == 0 {
+                assert_eq!(partial.memory_words(), expected);
+                break;
+            }
+            stops += 1;
+            assert_eq!(partial.view().pending_slot(), pending);
+            let again = Slab::memory_open(partial.memory_words(), &mut || true).unwrap();
+            assert_eq!(again.memory_words(), expected, "stopped at store {stop_at}");
+        }
+        assert!(stops >= 6, "a timestamp, four values, the cursor: {stops}");
+    }
+}
+
+#[test]
+fn recovery_refuses_a_pending_slot_that_is_not_one() {
+    let mut slab = three_rows();
+    let mut interrupted = stopped_in(&mut slab, 7);
+    // Bytes 48 to 52: the pending slot.
+    let mut bytes = interrupted[6].to_ne_bytes();
+    for bad in [10u32, u32::MAX] {
+        bytes[..4].copy_from_slice(&bad.to_ne_bytes());
+        interrupted[6] = u64::from_ne_bytes(bytes);
+        let error = Slab::memory_open(interrupted.clone(), &mut || true).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RondoError::SlabIo(SlabIoError::RecoveryRequired { .. })
+            ),
+            "{bad}: {error}"
+        );
+    }
+}
+
+#[test]
+fn bytes_that_are_not_a_slab_are_refused_without_reading_past_them() {
+    let good = three_rows().memory_words();
+    let open = |words: Vec<u64>| Slab::memory_open(words, &mut || true);
+    open(good.clone()).unwrap();
+
+    // Too short to hold a header, down to nothing at all.
+    for words in 0..8 {
+        assert!(open(good[..words].to_vec()).is_err(), "{words} words");
+    }
+    // A header that promises more than is there, and less.
+    assert!(open(good[..good.len() - 1].to_vec()).is_err());
+    let mut longer = good.clone();
+    longer.push(0);
+    assert!(open(longer).is_err());
+
+    // Header fields that point outside the slab. Byte offsets: slot count
+    // 16, column count 20, interval 24, cursor 32, series count 36.
+    let patched = |offset: usize, value: u32| {
+        let mut words = good.clone();
+        let mut bytes = words[offset / 8].to_ne_bytes();
+        bytes[offset % 8..offset % 8 + 4].copy_from_slice(&value.to_ne_bytes());
+        words[offset / 8] = u64::from_ne_bytes(bytes);
+        words
+    };
+    for (offset, value) in [
+        (0, 0),
+        (4, 1),
+        (16, 0),
+        (16, 11),
+        (16, u32::MAX),
+        (20, 0),
+        (20, 5),
+        (20, u32::MAX),
+        (32, 10),
+        (32, u32::MAX),
+        (36, 5),
+        (36, u32::MAX),
+    ] {
+        assert!(open(patched(offset, value)).is_err(), "{value} at {offset}");
+    }
+    let mut no_interval = good.clone();
+    no_interval[3] = 0;
+    assert!(open(no_interval).is_err());
+
+    // A directory entry that names no column reads as empty.
+    let entry = patched(64, 4);
+    let slab = open(entry).unwrap();
+    assert_eq!(slab.get_series_column(0), None);
+    assert_eq!(slab.get_series_column(1), Some(1));
+}
+
+#[test]
+fn an_index_outside_the_slab_panics_before_it_is_used() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut slab = three_rows();
+    let before = settled(slab.memory_words());
+    {
+        let view = slab.view();
+        for (slot, column) in [(10, 0), (u32::MAX, 0), (0, 4), (0, u32::MAX)] {
+            assert!(catch_unwind(|| view.read_value(slot, column)).is_err());
+            assert!(catch_unwind(|| view.read_slot(slot, column)).is_err());
+        }
+        for slot in [10, u32::MAX] {
+            assert!(catch_unwind(|| view.read_timestamp(slot)).is_err());
+        }
+    }
+    for slot in [10, u32::MAX] {
+        assert!(slab.begin_write(slot).is_err());
+    }
+    for column in [4, u32::MAX] {
+        let stored = catch_unwind(AssertUnwindSafe(|| {
+            let mut writer = slab.begin_write(5).unwrap();
+            writer.set_value(column, 1.0);
+            writer.commit();
+        }));
+        assert!(stored.is_err());
+        let cleared = catch_unwind(AssertUnwindSafe(|| {
+            let mut writer = slab.begin_write(5).unwrap();
+            writer.clear(column.saturating_add(1));
+            writer.commit();
+        }));
+        assert!(cleared.is_err());
+    }
+    assert!(slab.set_series_directory(&[0, 4]).is_err());
+    assert!(slab.set_series_directory(&[0, 1, 2, 3, 4]).is_err());
+    assert_eq!(settled(slab.memory_words()), before);
+}

@@ -323,8 +323,8 @@ fn corrupted(path: &str, reason: String) -> crate::error::RondoError {
 ///
 /// # Safety
 ///
-/// `base` must be the start of a live, page-aligned mapping readable for
-/// `len` bytes.
+/// `base` must be the start of live memory readable for `len` bytes and
+/// aligned to at least 8 bytes, as a page-aligned mapping is.
 unsafe fn check_mapping(base: *const u8, len: usize, path: &str) -> Result<(Geometry, SlabLayout)> {
     if len < HEADER_SIZE {
         return Err(corrupted(
@@ -797,8 +797,8 @@ impl SlabView {
 /// the fields are right and no manual implementation is needed.
 #[derive(Debug)]
 pub struct Slab {
-    /// The memory-mapped file.
-    mmap: MmapMut,
+    /// The slab's bytes: the memory-mapped file.
+    mmap: Backing,
     /// The slab's fixed shape, as read when it was opened or created.
     geometry: Geometry,
     /// Layout information for offset calculations.
@@ -809,8 +809,58 @@ pub struct Slab {
     /// write stores it without loading it first.
     write_seq: u64,
     /// The lease that makes this the slab's only writer. Dropped after the
-    /// mapping, which is declared first.
-    _lease: Arc<WriterLease>,
+    /// mapping, which is declared first. Every slab that is a file has one.
+    _lease: Option<Arc<WriterLease>>,
+}
+
+/// Where a writer's slab bytes are.
+#[derive(Debug)]
+enum Backing {
+    /// A file mapped read-write. Every slab outside this crate's own tests.
+    File(MmapMut),
+    /// Plain memory holding the same bytes a file would. For tests that run
+    /// the access code under an interpreter that checks every load and
+    /// store, which cannot map files. `u64` elements give it the 8-byte
+    /// alignment a page-aligned mapping has.
+    #[cfg(test)]
+    Memory(Vec<u64>),
+}
+
+impl Backing {
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::File(mmap) => mmap.as_ptr(),
+            #[cfg(test)]
+            Self::Memory(words) => words.as_ptr().cast(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            Self::File(mmap) => mmap.as_mut_ptr(),
+            #[cfg(test)]
+            Self::Memory(words) => words.as_mut_ptr().cast(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::File(mmap) => mmap.len(),
+            #[cfg(test)]
+            Self::Memory(words) => words.len() * 8,
+        }
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        match self {
+            Self::File(mmap) => mmap.flush(),
+            #[cfg(test)]
+            Self::Memory(_) => Ok(()),
+        }
+    }
 }
 
 /// A point at which recovery can be cut short, for tests that stand in for
@@ -885,12 +935,12 @@ impl Slab {
         let mmap = unsafe { MmapMut::map_mut(&file).map_err(write_failed)? };
 
         let mut slab = Self {
-            mmap,
+            mmap: Backing::File(mmap),
             geometry,
             layout,
             path: path_str,
             write_seq: 0,
-            _lease: Arc::clone(lease),
+            _lease: Some(Arc::clone(lease)),
         };
         slab.initialize();
         Ok(slab)
@@ -981,6 +1031,28 @@ impl Slab {
         Ok(slab)
     }
 
+    /// Opens like [`Slab::open`], asking `gate` before each store of a
+    /// recovery, and stopping the recovery where it answers `false`.
+    ///
+    /// For tests that end a process part of the way through a recovery: the
+    /// gate is where such a test reports how far it got and waits to be
+    /// killed. A recovery that is stopped leaves the sequence odd, and the
+    /// slab that is returned must not be written to.
+    ///
+    /// # Errors
+    ///
+    /// As [`Slab::open`].
+    #[doc(hidden)]
+    pub fn open_with_recovery_gate<P: AsRef<Path>>(
+        path: P,
+        lease: &Arc<WriterLease>,
+        gate: &mut dyn FnMut() -> bool,
+    ) -> Result<Self> {
+        let mut slab = Self::open_unrecovered(path.as_ref(), lease)?;
+        slab.recover(gate)?;
+        Ok(slab)
+    }
+
     /// Maps an existing slab for writing, without looking at its sequence.
     fn open_unrecovered(path: &Path, lease: &Arc<WriterLease>) -> Result<Self> {
         Self::check_lease(path, lease)?;
@@ -1010,12 +1082,12 @@ impl Slab {
         };
 
         Ok(Self {
-            mmap,
+            mmap: Backing::File(mmap),
             geometry,
             layout,
             path: path_str,
             write_seq,
-            _lease: Arc::clone(lease),
+            _lease: Some(Arc::clone(lease)),
         })
     }
 
@@ -1400,6 +1472,58 @@ impl Slab {
 /// protocol. Bounds are checked here.
 #[cfg(test)]
 impl Slab {
+    /// Makes a slab in plain memory: the bytes [`Slab::create`] would put in
+    /// a file, by the same code.
+    pub(crate) fn memory_create(geometry: Geometry) -> Result<Self> {
+        let path = "(memory)".to_string();
+        let layout = SlabLayout::new(&geometry).map_err(|reason| SlabIoError::InvalidGeometry {
+            path: path.clone(),
+            reason,
+        })?;
+        assert!(layout.file_size.is_multiple_of(8));
+        let mut slab = Self {
+            mmap: Backing::Memory(vec![0; layout.file_size / 8]),
+            geometry,
+            layout,
+            path,
+            write_seq: 0,
+            _lease: None,
+        };
+        slab.initialize();
+        Ok(slab)
+    }
+
+    /// Opens a slab from the bytes of one, as [`Slab::open`] does from a
+    /// file: the same checks, and the same recovery, which stops where
+    /// `gate` says no.
+    pub(crate) fn memory_open(words: Vec<u64>, gate: RecoveryGate<'_>) -> Result<Self> {
+        let path = "(memory)".to_string();
+        // SAFETY: The pointer and length are those of the vector, which is
+        // 8-byte aligned and lives, unmoved, in the slab that is returned.
+        let (geometry, layout) =
+            unsafe { check_mapping(words.as_ptr().cast(), words.len() * 8, &path)? };
+        // SAFETY: check_mapping found the header inside the buffer.
+        let write_seq = unsafe { load_u64(words.as_ptr().cast(), field::WRITE_SEQ) };
+        let mut slab = Self {
+            mmap: Backing::Memory(words),
+            geometry,
+            layout,
+            path,
+            write_seq,
+            _lease: None,
+        };
+        slab.recover(gate)?;
+        Ok(slab)
+    }
+
+    /// A copy of the bytes of a slab made in memory.
+    pub(crate) fn memory_words(&self) -> Vec<u64> {
+        match &self.mmap {
+            Backing::Memory(words) => words.clone(),
+            Backing::File(_) => panic!("not a slab in memory"),
+        }
+    }
+
     fn write_timestamp(&mut self, slot_index: u32, timestamp: u64) {
         assert!(slot_index < self.geometry.slot_count);
         // SAFETY: The slot was checked.

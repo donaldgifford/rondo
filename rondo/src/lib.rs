@@ -79,6 +79,8 @@ pub mod consolidate;
 pub mod error;
 pub mod export;
 pub mod lease;
+#[cfg(test)]
+mod pure_buffer;
 pub mod query;
 pub mod reader;
 #[cfg(feature = "prometheus-remote-write")]

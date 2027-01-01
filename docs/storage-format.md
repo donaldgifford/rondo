@@ -6,6 +6,7 @@ This document describes the byte-level format of rondo slab files.
 
 ```text
 <store_path>/
+  .rondo.lock                  # Empty; locked by the store's one writer
   meta.json                    # JSON: schema configs + hashes
   series_index.bin             # JSON: registered series metadata
   consolidation_cursors.json   # JSON: consolidation progress per tier
@@ -34,8 +35,9 @@ Each `.slab` file is a fixed-size, memory-mapped file containing a ring buffer o
 | 24     | 8    | `u64`   | interval_ns   | Sample interval in nanoseconds       |
 | 32     | 4    | `u32`   | write_cursor  | Current write position (slot index)  |
 | 36     | 4    | `u32`   | series_count  | Number of registered series          |
-| 40     | 8    | `u64`   | write_seq     | Write sequence (version 2; see below) |
-| 48     | 16   | `[u8]`  | _reserved     | Zero-filled, reserved for future use |
+| 40     | 8    | `u64`   | write_seq     | Write sequence (see below)           |
+| 48     | 4    | `u32`   | pending_slot  | Slot of the write in progress (see below) |
+| 52     | 12   | `[u8]`  | _reserved     | Zero-filled, reserved for future use |
 
 All multi-byte fields are stored in **native endianness** (the file is not portable across architectures, by design — it's ephemeral per-host storage).
 
@@ -44,26 +46,106 @@ All multi-byte fields are stored in **native endianness** (the file is not porta
 | Version | Change |
 |---------|--------|
 | 1       | Original format. Not supported. |
-| 2       | `write_seq` at offset 40. The series directory is padded so that the data region starts on an 8-byte boundary. |
+| 2       | `write_seq` at offset 40 and `pending_slot` at offset 48. The series directory is padded so that the data region starts on an 8-byte boundary. |
 
 Only version 2 is opened. Any other version is refused, by the writer and by a reader, with an error that says so. There is no upgrade from version 1: a store made before version 2 has to be deleted and created again. No release of rondo wrote version 1.
 
-### Write sequence
+### Limits
 
-`write_seq` lets a reader in another process tell that a slot is being changed. The writer adds 1 before it changes a slot (the value is then odd) and 1 again when the change is complete (even). A change is everything one write does: clearing a reused slot, the timestamp, every value of a batch, and the write cursor.
+A slab is created, and opened, only if all of these hold. They are checked with 64-bit checked arithmetic before a file is created or a byte of the data is touched.
 
-A reader loads `write_seq`, reads the slot, and loads `write_seq` again. If the first value was odd or the two differ, the read overlapped a write and is tried again, up to 64 times. After that:
+- `slot_count` is between 1 and `u32::MAX - 1`. (`u32::MAX` in `pending_slot` means "no slot".)
+- `max_series` and `interval_ns` are at least 1.
+- The file size the header implies is at most 1 TiB, and is exactly the size of the file.
+- `write_cursor` is less than `slot_count`, and `series_count` is at most `max_series`.
+- The slab's `slot_count`, `max_series` and `interval_ns` are the ones `meta.json` gives its tier. The schema hash is the same in every tier of a schema, so it cannot tell that two tiers' files have changed places; their shapes can.
 
-- If `write_seq` stayed at one odd value the whole time, the writer is stopped inside a write or ended there. The reader takes the slot as it is, since waiting cannot improve it. The next writer to open the slab makes the value even.
-- Otherwise the writer kept writing throughout, and the reader leaves that point out of its result and counts it (`QueryResult::contended`).
+A store opened for writing or reading also checks `meta.json` (each schema valid, each hash the hash of its schema) and `series_index.bin` (per schema: IDs exactly `0..n`, `n` at most `max_series`, each series in the column of its ID) before it uses either.
 
-The writer's own process does not use `write_seq` to read: there a `&mut` borrow already keeps readers out.
+## One writer per store
+
+A store has at most one writer at a time, in any process. The writer holds an exclusive advisory lock (`flock`, through `File::try_lock`) on `.rondo.lock` in the store directory for as long as it has the store open.
+
+- The lock is taken before anything else: before deciding whether the directory holds a store, and before a slab is created, opened, recovered or written.
+- A second writer gets `StoreError::WriterAlreadyActive` at once. It does not wait, and it has changed nothing.
+- The lock belongs to the open file, so it ends when the process does, however it ends. There is no stale lock to clean up. The file itself is never removed, and its existence means nothing.
+- Readers (`StoreReader`) do not take the lock and are never refused.
+- `Slab::create` and `Slab::open` take the lease as an argument and refuse a path it does not cover, so the slab API cannot be used to write around it.
+
+The lock is advisory: it stops a second rondo writer, not another program that writes to the files. It is as reliable as `flock` is on the filesystem. Local filesystems are what rondo is for.
+
+`Store::open` on an empty or half-made directory creates the store, and writes `meta.json` last, by rename. A directory without `meta.json` is not a store, so a creation that is interrupted is started again by the next `Store::open`. `Store::open_existing` creates nothing.
+
+## How a write is published
+
+Every change to a slot is made like this, in this order:
+
+1. The request is checked as a whole: the timestamp, every value, every handle and column. A request that is refused has stored nothing.
+2. `pending_slot` is set to the slot about to change.
+3. `write_seq` is increased by 1. It is now odd.
+4. The slot is changed: stale columns cleared if the slot is reused for a new interval, the timestamp, each value of the batch, and the write cursor if this is now the newest row.
+5. `write_seq` is increased by 1 again. It is now even.
+
+`pending_slot` is left as it is after step 5. It means something only while `write_seq` is odd.
+
+A write that is given up inside the process (an error or a panic between steps 3 and 5) sets the slot's timestamp to 0 and its values to NaN, puts the cursor on the newest row that is left, and then does step 5. The row is lost; no part of it is published.
+
+### What a reader does
+
+A reader is a different process with the file mapped read-only. For each point it:
+
+1. loads `write_seq`; if it is odd, tries again;
+2. loads the slot's timestamp and the series' value;
+3. loads `write_seq` again; if it differs from step 1, tries again.
+
+A point is returned only after two equal, even loads of `write_seq` around it. After 64 tries the reader gives up on that slot: the point is left out and counted in `QueryResult::contended()`. That is the only outcome of running out of tries. A reader never returns what it read under an odd or changing sequence, and never decides on its own that the writer has died.
+
+The sequence covers the whole slab, not one slot. While a write is open, every slot of that slab reads as contended.
+
+### What a query guarantees
+
+For **each point**: the timestamp and the value were both in the slot at a moment when no write was open. They are one committed row's timestamp and that row's value for the series, never a timestamp from one write with a value from another, and never part of a row.
+
+Across **a range**: nothing beyond that. The slots are read one after another while the writer carries on, so a result is not a snapshot. It can hold rows committed after the query began, and it can lack rows the writer replaced in the meantime. Points the reader could not read are missing from it; `contended()` says how many, and it is 0 for a result that left nothing out for that reason.
+
+A writer's own queries (`Store::query`) need none of this: the borrow checker keeps a write from overlapping them.
+
+### A writer that stops
+
+If the writer is paused inside a write, readers report contention until it goes on, and then see the row whole.
+
+If the writer's process ends inside a write, `write_seq` stays odd. Readers keep reporting contention, for every slot of that slab, until a writer opens the store again. Opening it recovers the slab:
+
+1. `write_seq` is odd, so a write was open. The slot is the one in `pending_slot`. It is not worked out from the cursor: a write goes to the slot its timestamp names, and after a gap in time that is not the slot after the cursor.
+2. That slot's values are set to NaN and its timestamp to 0.
+3. The cursor is set to the slot with the newest timestamp left, or to 0 if none is left.
+4. `write_seq` is made even.
+
+Steps 2 and 3 give the same result however often they run, and `pending_slot` and the odd sequence are untouched until step 4. A recovery that is itself interrupted is simply run again by the next writer.
+
+What is lost is the whole row in that slot: the write that was open, and anything committed earlier to the same slot for the same interval, because nothing in the file says which of its values were which. No other slot changes.
+
+If `write_seq` is odd and `pending_slot` does not name a slot of the slab, the slab was not left by this protocol. Opening it fails with `SlabIoError::RecoveryRequired` and the file is left exactly as it was. Readers go on reporting contention.
+
+This is about a process that stops. It says nothing about power loss or a kernel crash: rondo does not order its writes to disk, and `Slab::sync` is the only point at which it asks for them to be written.
+
+### How the bytes are accessed
+
+The file is mapped shared. A reader maps it read-only, so a store can be read by a process that has no permission to write it.
+
+- A reader loads each field with a volatile read of an aligned `u32` or `u64` through a raw pointer, and orders its loads against the sequence with memory fences. It does not use atomic types: those need memory that may be written. It never forms a Rust reference into the mapping, and never copies the header as a whole.
+- The writer stores through atomic integers of the same width at the same address, on its read-write mapping.
+- The fixed fields (`slot_count`, `max_series`, `interval_ns`, the schema hash) are read once and kept. The fields that change (`write_cursor`, `series_count`) are loaded each time and compared with the fixed ones before they are used as an index.
+
+This needs a 64-bit target with 64-bit atomic integers; the crate does not compile for anything else. It has been run on x86-64 and, in CI, on 64-bit ARM. The reader and the writer have to be on the same machine.
+
+A slab never changes size. The writer creates it with its final size, with `O_EXCL`, and writes the magic bytes last, so a file that is only partly made is not taken for a slab. Nothing in rondo truncates or replaces a slab that exists. A reader's mapping relies on that: if another program truncates the file, a load past its new end is a `SIGBUS`, which rondo cannot catch.
 
 ### Alignment
 
 Every timestamp and value is at an offset that is a multiple of 8, and the file is mapped at a page boundary, so each is 8-byte aligned in memory. The series directory is `max_series * 4` bytes, which is a multiple of 8 only when `max_series` is even; when it is odd, 4 bytes of zero padding follow the directory.
 
-This is relied on. Timestamps and values are read and written as atomic 64-bit integers, by the writer and by readers in other processes at the same time. That needs aligned addresses, and it keeps a value from lying across two cache lines, where another process could see it half-stored. See [INV-0002](investigation/0002-undefined-behaviour-in-how-slab-data-is-accessed.md).
+This is relied on. Timestamps and values are stored as atomic 64-bit integers by the writer and loaded as whole 64-bit integers by readers in other processes at the same time. That needs aligned addresses, and it keeps a value from lying across two cache lines, where another process could see it half-stored. See [INV-0002](investigation/0002-undefined-behaviour-in-how-slab-data-is-accessed.md).
 
 ### Series Directory
 
@@ -75,7 +157,11 @@ Immediately after the header, at offset 64:
 
 Size: `max_series * 4` bytes.
 
-Each entry maps a series ID to its column index in the data region. Currently this is an identity mapping (series 0 → column 0, etc.) but the indirection allows future series reordering.
+Each entry maps a series ID to its column index in the data region, or holds `u32::MAX` if the series is not registered. An entry that is not less than `max_series` reads as not registered. Currently this is an identity mapping (series 0 → column 0, etc.) but the indirection allows future series reordering.
+
+The directory and `series_count` of a slab are those of its own schema, and every tier of a schema holds the same ones. Registering a series saves `series_index.bin` first, then writes the entries, then the count. A reader watches the count: when it changes, the index already has the series. Opening a store for writing writes every schema's directory and count again from the index.
+
+`series_count` decides how many columns of a reused slot are cleared.
 
 ### Data Region
 
@@ -138,11 +224,12 @@ Slots that have never been written contain `0` for the timestamp and `NaN` for t
 
 ## Write Cursor
 
-The `write_cursor` field in the header tracks the most recently written slot. It advances monotonically (modulo `slot_count`) and is used to determine:
+The `write_cursor` field in the header is the slot of the newest row. It is always less than `slot_count`; a value that is not is refused when the slab is opened, and a reader that finds one later refuses the query. It is used to determine:
 
-- Whether the ring has wrapped (cursor has exceeded `slot_count`)
-- Where to start reading for consolidation
-- The oldest valid data in the ring
+- Whether the ring has wrapped (the slot after the cursor holds data)
+- The newest row, and from there the oldest: the first slot after the cursor that holds data
+
+A write to an older interval than the newest row does not move it.
 
 ## Consolidation Cursors
 

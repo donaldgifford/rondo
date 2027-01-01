@@ -141,6 +141,8 @@ iteration, which is the worst case for a write.
 | 2026-12-31 | Clear a reused slot before writing to it | 8.5 ns | 9.1 ns each | 515 ns |
 | 2026-12-31 | Write sequence on every write (slab format 2) | 8.9 ns | 8.9 ns each | 506 ns |
 | 2027-01-01 | Data region aligned, timestamps and values stored as atomics (slab format 2) | 8.6 ns | 8.7 ns each | 512 ns |
+| 2027-01-01 | Pending slot stored before every write; writes go through `SlotWriter` | 8.9 ns | 8.9 ns each | 537 ns |
+| 2027-01-01 | Handles checked against the series index; batches checked whole before writing | 9.2 ns | 9.3 ns each | 576 ns |
 
 Measured on x86_64 Linux 6.18, Rust 1.101, with
 `cargo bench -p rondo --bench record -- --warm-up-time 1 --measurement-time 3`.
@@ -175,6 +177,26 @@ them, so that one figure is not steady enough to carry a conclusion. The
 floor did not rise. Part of the gain may be the layout: the benchmark's
 1-series store has `max_series` 11, which put every value 4 bytes off an
 8-byte boundary before this change.
+
+**2027-01-01, the pending slot.** Every write stores the slot it is about
+to change in the header before it makes the write sequence odd, so that a
+write cut short by the process ending can be undone (INV-0001, finding 7).
+Against a baseline taken the same day on the same host at the commit before
+(8.5 ns, 8.6 ns each, 520 ns), two runs gave 8.9 and 8.9 ns, 8.9 ns each
+both times, and 535 and 540 ns: about 0.3 ns a `record()` call, and 3% on
+a batch of 30. One more store to a header line that is already being
+written.
+
+**2027-01-01, checked handles.** `record()` and `record_batch()` refuse a
+handle that is not in the series index, and a batch is checked as a whole
+(timestamp, every handle, every value) before any of it is written
+(INV-0001, finding 10). Two runs: 9.0 and 9.3 ns, 9.3 ns each both times,
+581 and 571 ns. About 0.4 ns a `record()` call, and about 1.2 ns per entry
+of a batch, which is a second pass over the entries. It is the price of a
+safe call that cannot store outside a slab.
+
+Taken together, a `record()` of one series went from 6.4 ns on `main` to
+about 9.2 ns, and a batch of 30 from 494 ns to about 576 ns.
 
 This does not change the p99 figures of Benchmark A, which are bounded by
 the timer's resolution (about 41 ns).

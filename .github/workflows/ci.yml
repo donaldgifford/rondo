@@ -76,8 +76,76 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
         run: just test
+      # Debug assertions are off here, so this is the build that shows the
+      # bounds checks are real checks.
+      - name: Run tests (release)
+        run: just test-release
       - name: Run doctests
         run: just test-doc
+
+  # The slab's loads and stores, run over plain memory under Miri, which
+  # checks each one for alignment, bounds, initialization and pointer
+  # validity. Miri cannot map a file, so this runs the `pure_buffer` tests
+  # only. The nightly and the flags are read from the justfile, which is
+  # where `just miri` takes them from.
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Read the Miri toolchain and flags from the justfile
+        id: miri
+        run: |
+          toolchain="$(sed -n 's/^miri_toolchain := "\(.*\)"$/\1/p' justfile)"
+          flags="$(sed -n 's/^miri_flags := "\(.*\)"$/\1/p' justfile)"
+          test -n "$toolchain"
+          test -n "$flags"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+          echo "flags=$flags" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.miri.outputs.toolchain }}
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+      # `+<toolchain>` because rust-toolchain.toml would otherwise select stable.
+      - name: Run the pure-buffer tests under Miri
+        run: cargo "+$TOOLCHAIN" miri test -p rondo --lib pure_buffer
+        env:
+          TOOLCHAIN: ${{ steps.miri.outputs.toolchain }}
+          MIRIFLAGS: ${{ steps.miri.outputs.flags }}
+
+  # The storage engine on a native 64-bit ARM machine, debug and release.
+  # x86-64 lets a misaligned or unordered access through where ARM may not,
+  # so the other jobs cannot stand in for this one. Plain `cargo test` with
+  # the development toolchain's version; the demo VMM is x86-64 KVM only and
+  # is left out.
+  test-arm64:
+    name: Test (ARM64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+      - name: Read the development toolchain from mise.toml
+        id: rust
+        run: |
+          version="$(sed -n 's/^rust = { version = "\([^"]*\)".*$/\1/p' mise.toml)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Show the machine
+        run: uname -m && rustc "+$RUST" -vV
+        env:
+          RUST: ${{ steps.rust.outputs.version }}
+      - name: Run tests
+        run: cargo "+$RUST" test -p rondo -p rondo-cli --all-features --locked
+        env:
+          RUST: ${{ steps.rust.outputs.version }}
+      - name: Run tests (release)
+        run: cargo "+$RUST" test -p rondo -p rondo-cli --all-features --locked --release
+        env:
+          RUST: ${{ steps.rust.outputs.version }}
 
   coverage:
     name: Coverage

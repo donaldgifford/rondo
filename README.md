@@ -81,7 +81,16 @@ for handle in reader.handles() {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-A reader never sees a point half-written: see "Write sequence" in
+A store has one writer at a time: a second `Store::open` on the same
+directory, in any process, fails with `WriterAlreadyActive` while the first
+is alive. Readers are never refused.
+
+A reader never returns a point that was half-written. While a write is in
+progress it leaves the points it cannot read out of the result and counts
+them (`QueryResult::contended()`), and a result is not a snapshot of a
+range. If the writer's process dies inside a write, readers keep reporting
+contention until a writer opens the store again, which undoes that one
+write. See "How a write is published" in
 [docs/storage-format.md](docs/storage-format.md).
 
 ## CLI

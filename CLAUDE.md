@@ -15,7 +15,9 @@ just build                # cargo build --workspace
 just test                 # cargo nextest run --workspace --all-features
 just test record          # args go to nextest: tests whose name contains "record"
 just crate=rondo test     # narrow any recipe to one crate
+just test-release         # the same in a release build (debug assertions off)
 just test-doc             # doctests (nextest does not run them)
+just miri                 # slab code over plain memory under Miri (installs its pinned nightly)
 just fmt                  # rustfmt and taplo, in place
 just clippy               # clippy, warnings as errors (all features, then rondo with none)
 just deny                 # cargo deny check
@@ -59,8 +61,11 @@ The storage engine is built around these core abstractions (see `docs/MVP.md` fo
 
 **Key design constraints:**
 
-- Single-writer assumption (no locking on hot path)
-- Readers in other processes are kept consistent by the slab's write sequence (`write_seq`, a seqlock): every change to a slot goes between `Slab::begin_write` and `Slab::end_write`. A new write path must do the same
+- One writer per store, enforced by a lock on `.rondo.lock` (`lease.rs`, `WriterLease`) taken before anything in the directory is opened or created; no locking on the hot path. `Slab::create` and `Slab::open` take the lease
+- Readers in other processes are kept consistent by the slab's write sequence (`write_seq`, a seqlock): every change to a slot goes through the `SlotWriter` that `Slab::begin_write` returns, and is published by `commit`. A new write path must do the same, and must check its whole request before it calls `begin_write`
+- A reader's mapping is read-only: load from it with `load_u32`/`load_u64` (volatile), never through an atomic type or a reference. Only the writer uses atomics (`docs/storage-format.md`, "How the bytes are accessed")
+- Every index that reaches a slab (slot, column, series ID, cursor, count) is checked in release builds inside the safe API; `debug_assert!` alone is not a bounds check
+- A change to slab access code gets a test in `rondo/src/pure_buffer.rs`, which is what `just miri` runs
 - A change to the write path gets a row in "Write-path floor" in `docs/benchmarks.md`
 - Zero heap allocation on the `record()` write path
 - No background threads — caller drives all maintenance via `consolidate()`
@@ -79,7 +84,7 @@ The storage engine is built around these core abstractions (see `docs/MVP.md` fo
 
 GitHub Actions workflows in `.github/workflows/`. They install tools with mise and run the same just recipes as `just ci`:
 
-- **ci.yml** — PR labeler, fmt (rustfmt + taplo), clippy, rustdoc, cargo-deny, repo linters, nextest, doctests, coverage (llvm-cov → codecov), MSRV check, benchmarks (main only)
+- **ci.yml** — PR labeler, fmt (rustfmt + taplo), clippy, rustdoc, cargo-deny, repo linters, nextest (debug and release), doctests, Miri (its own pinned nightly, `miri_toolchain` in the `justfile`), tests on a native ARM64 runner, coverage (llvm-cov → codecov), MSRV check, benchmarks (main only)
 - **changelog.yml** — fails a PR whose `CHANGELOG.md` differs from `git-cliff -o CHANGELOG.md`
 - **changelog-regen.yml** — regenerates `CHANGELOG.md` on main
 - **pr-labels.yml** — requires exactly one of `major`, `minor`, `patch`, `dont-release` on a PR

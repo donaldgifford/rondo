@@ -25,6 +25,11 @@ created: 2026-12-31
   - [4. A reused slot kept the last lap's values: confirmed, fixed here](#4-a-reused-slot-kept-the-last-laps-values-confirmed-fixed-here)
   - [5. A reader that stays open goes stale: new](#5-a-reader-that-stays-open-goes-stale-new)
   - [6. Timestamps and values were stored through misaligned pointers: new, fixed here](#6-timestamps-and-values-were-stored-through-misaligned-pointers-new-fixed-here)
+  - [7. A writer that dies inside a write: new, fixed here](#7-a-writer-that-dies-inside-a-write-new-fixed-here)
+  - [8. Nothing stopped a second writer: new, fixed here](#8-nothing-stopped-a-second-writer-new-fixed-here)
+  - [9. A schema's series counts went to another schema's slabs: new, fixed here](#9-a-schemas-series-counts-went-to-another-schemas-slabs-new-fixed-here)
+  - [10. A safe call could compute an address outside a slab: new, fixed here](#10-a-safe-call-could-compute-an-address-outside-a-slab-new-fixed-here)
+  - [Evidence for findings 3 and 7 to 10](#evidence-for-findings-3-and-7-to-10)
 - [Conclusion](#conclusion)
 - [Recommendation](#recommendation)
   - [Decisions](#decisions)
@@ -183,6 +188,20 @@ is the run-to-run noise of this benchmark. The sequence has no measurable
 cost on x86_64. It was not measured on aarch64, where the fence after the
 first store is a real barrier instruction.
 
+The first version of this fix had two faults, found in review of the pull
+request and corrected on the branch; findings 7 to 10 are the rest of that
+review.
+
+- A reader that saw the same odd sequence 64 times took the writer for
+  dead and returned the slot as it was. A writer that is merely paused
+  looks the same, so this could return half a row, which is the thing the
+  sequence exists to prevent. A reader now has one outcome when it runs
+  out of tries: the point is left out and counted. It never returns what
+  it read under an odd or changing sequence.
+- The reader loaded through `AtomicU64`, on a mapping it had opened
+  read-only. See [INV-0002](0002-undefined-behaviour-in-how-slab-data-is-accessed.md),
+  finding 8.
+
 ### 4. A reused slot kept the last lap's values: confirmed, fixed here
 
 This was the open question in #8, and it is not a reader problem. It
@@ -264,9 +283,98 @@ alignment. It worked on x86_64 and was undefined behaviour all the same.
 
 Fixed on this branch by moving the data: version 2 of the format pads the
 series directory so that the data region always starts on an 8-byte
-boundary, and timestamps and values are read and written as atomics.
+boundary, so that every timestamp and value is aligned.
 [INV-0002](0002-undefined-behaviour-in-how-slab-data-is-accessed.md) has
 the whole of it, including why nothing ever complained.
+
+### 7. A writer that dies inside a write: new, fixed here
+
+With the reader no longer guessing (finding 3), a writer that ends between
+making the sequence odd and making it even leaves every reader reporting
+contention. Something has to undo the write, and it has to know which slot
+the write was in.
+
+The slot cannot be worked out from the cursor. A write goes to the slot its
+timestamp names: in a ring of ten slots with the cursor at 2, a write five
+intervals later is in slot 7, and the cursor still says 2 when the process
+dies.
+
+So the writer records it. `pending_slot` (four of the reserved header
+bytes) is stored before the sequence goes odd and left alone until it is
+even again. Opening a store for writing, with an odd sequence, sets that
+slot's timestamp to 0 and its values to NaN, puts the cursor on the newest
+row left, and only then makes the sequence even. Each step gives the same
+result if it is run twice, so a recovery that is itself killed is run again
+by the next writer. An odd sequence with a `pending_slot` that is not a
+slot is refused (`RecoveryRequired`) and the file is not touched.
+
+What is lost is that one row. This is about a process that stops, not
+about power loss: rondo does not order its writes to disk.
+
+### 8. Nothing stopped a second writer: new, fixed here
+
+Recovery is only sound if no writer is alive, and the single-writer rule
+was a comment. A writer now holds an exclusive `flock` on `.rondo.lock` in
+the store directory (`File::try_lock`, no new dependency) from before it
+looks at the directory until it has closed every slab. A second writer is
+refused at once with `WriterAlreadyActive`. The lock dies with the process,
+so there is nothing stale to clean up. Readers do not take it.
+`Slab::create` and `Slab::open` take the lease as an argument, so the slab
+API cannot be used to write around it.
+
+### 9. A schema's series counts went to another schema's slabs: new, fixed here
+
+`Store::register` handed the tiers of one schema to a function that
+indexed them as schemas. Tier `i` of whichever schema was being registered
+got the series count of schema `i`. With one schema and one tier, which is
+what every test had, that is the right answer.
+
+The count decides how many columns of a reused slot are cleared (finding
+4), so a count that is too small brings stale values back, and one that is
+too large stores past the slab's last column. It also made
+`StoreReader::is_stale` wrong for every schema but the first.
+
+Each tier now gets its own schema's directory and count, written by one
+function that checks them against the slab first. Opening a store writes
+them all again from the series index, which repairs a store the old code
+left wrong. The index is saved before the count is published, so a reader
+that sees a new count finds the series.
+
+### 10. A safe call could compute an address outside a slab: new, fixed here
+
+Handles are plain public structs, `SlabRef` reads were bounds-checked by
+debug assertions only, the layout arithmetic was unchecked, and a slab was
+identified by its schema hash, which is the same for every tier of a
+schema. In a release build, a handle with a large column, a header with
+large numbers, or two tier files in each other's places led to a load or a
+store outside the slab.
+
+Now: the layout is computed with checked 64-bit arithmetic and capped at
+1 TiB before a file is created or mapped; reads check slot and column in
+release builds; a cursor or series count is compared with the slab's shape
+before it is used; `record`, `record_batch` and `query`, on `Store` and on
+`StoreReader`, refuse a handle that is not in the series index; a batch is
+checked as a whole before any of it is written; and each slab's shape is
+compared with what `meta.json` gives its tier.
+
+### Evidence for findings 3 and 7 to 10
+
+- Real processes, kept in step with pipes and no sleeps
+  (`rondo/tests/integration_process.rs`): a writer paused inside a row
+  (readers report contention, a second writer is refused, and after it
+  goes on the same readers see the whole row); a writer killed there (the
+  ten-slot, cursor-at-2, slot-7 case: recovery changes slot 7 and no other
+  byte); a recovery killed before each of its stores in turn; four
+  processes creating one store at once, five rounds, one winner each time.
+- Unequal schemas (`integration_schemas.rs`): 2 tiers and 5 columns
+  against 3 tiers and 2 columns, registrations interleaved, every slab's
+  count and directory checked after each.
+- Refused input (`integration_bounds.rs`): the first index past each limit
+  and `u32::MAX`, batches that are wrong in their last entry, schemas whose
+  size overflows, swapped tier files, edited metadata. Run in a release
+  build too (`just test-release`).
+- Miri over plain memory (`just miri`, `rondo/src/pure_buffer.rs`), and the
+  test suite on a native 64-bit ARM runner. INV-0002, finding 8.
 
 <!--docz:findings:end-->
 
@@ -276,16 +384,21 @@ the whole of it, including why nothing ever complained.
 **Answer:** Yes, with this branch. Before it, no.
 
 All three issues were real, and #8 could be observed: about one point in
-10,000 was wrong with a writer and a reader at full speed. Three more
-problems turned up: a reused slot kept stale values (a bug in a single
-process as well), a reader that stayed open stopped seeing new series and,
-once the ring wrapped, most of the data, and the data region was accessed
-through misaligned pointers when `max_series` is odd.
+10,000 was wrong with a writer and a reader at full speed. Seven more
+problems turned up, three while investigating and four in review of the
+fix: a reused slot kept stale values (a bug in a single process as well), a
+reader that stayed open stopped seeing new series and, once the ring
+wrapped, most of the data, the data region was accessed through misaligned
+pointers when `max_series` is odd, a writer that died inside a write had
+nothing to undo it, nothing stopped a second writer, series counts went to
+the wrong schema's slabs, and a safe call could reach outside a slab.
 
-All six are fixed on this branch. A second process can open a store with
+All ten are fixed on this branch. A second process can open a store with
 read permission only, without knowing its schemas, see what the writer
 records as it records it, and never pair a timestamp with a value from
-another write.
+another write. While a write is open, and after a writer dies inside one
+until the next writer opens the store, it is told that points are missing
+instead of being given them.
 
 <!--docz:conclusion:end-->
 
@@ -326,21 +439,27 @@ Taken on 2026-12-31, by Donald Gifford:
   reserved header bytes. Version 1 slabs are refused, by the writer and by
   a reader: decision 4 allowed the version to change, and INV-0002 then
   changed the layout as well, so there is nothing to upgrade in place.
-- **Retries** are bounded at 64, as decided. One case was added: a
-  sequence that stays at the same odd value for all 64 tries means the
-  writer is stopped inside a write or ended there, and the slot is returned
-  as it is. Without that, a writer that crashed mid-write would hide every
-  point from every reader until another writer opened the store.
+- **Retries** are bounded at 64, as decided, and running out of them has
+  one outcome: the point is left out and counted. A writer that dies inside
+  a write therefore hides that slab's points from readers until another
+  writer opens the store and recovers it (finding 7). That was chosen over
+  a reader that guesses.
+- **One writer** is enforced with a lock file, and an interrupted write is
+  undone from a recorded slot (findings 7 and 8). Neither was proposed;
+  both came from review.
 
 ### Left open
 
 - The 3 ns that finding 4 added to `record()` is accepted but unexplained.
   It is worth an hour with `perf`.
-- The write sequence was measured on x86_64 only. Measure it on aarch64
+- The write path was benchmarked on x86_64 only. The tests run on a native
+  64-bit ARM runner in CI; the benchmarks do not. Measure it on aarch64
   before naos's macOS backend depends on the write path.
-- Registering a series is not under the write sequence. A reader can see
-  the new series count before the index file is renamed into place;
-  `refresh()` then reports no change and the next call picks it up.
+- A writer that dies inside a write leaves readers without that slab's
+  points until a writer opens the store again. A program that only reads
+  cannot repair it, by design. Whether that is acceptable for naos, whose
+  VMM is the writer, is naos's call.
+- Nothing here is a claim about power loss.
 - `Store` still maps a store read-write even when it is only queried.
   Programs that only read should use `StoreReader`.
 

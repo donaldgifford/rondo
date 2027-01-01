@@ -25,7 +25,8 @@ created: 2026-12-31
   - [4. Other machines](#4-other-machines)
   - [5. A misaligned value can be seen half-stored: this part is the machine](#5-a-misaligned-value-can-be-seen-half-stored-this-part-is-the-machine)
   - [6. The second undefined behaviour: memory another process changes](#6-the-second-undefined-behaviour-memory-another-process-changes)
-  - [7. What was done](#7-what-was-done)
+  - [7. What was done first](#7-what-was-done-first)
+  - [8. Atomics on a read-only mapping: a third one, introduced by the fix](#8-atomics-on-a-read-only-mapping-a-third-one-introduced-by-the-fix)
 - [Conclusion](#conclusion)
 - [Recommendation](#recommendation)
   - [The slab format version](#the-slab-format-version)
@@ -265,13 +266,16 @@ What the code may and may not do with such memory:
 | ------ | -------- |
 | Make a `&u64`, `&[f64]` or `&SlabHeader` into the mapping | No. A reference promises the value does not change while it lives |
 | `ptr::read` of a value the writer may be storing | A data race in the language's terms. Works in practice |
-| An atomic load (`AtomicU64`, any ordering) | Yes. Racing atomic accesses are defined. Needs an aligned address |
+| An atomic load (`AtomicU64`, any ordering) | Between threads, yes: racing atomic accesses are defined. Needs an aligned address, and memory that may be written (finding 8) |
 
 On x86_64 and aarch64 a relaxed atomic load or store of 8 bytes is the
 same instruction as a plain one. The difference is only in what the
 compiler is allowed to assume around it.
 
-### 7. What was done
+### 7. What was done first
+
+This is the first version of the fix. Finding 8 changes the reader's side
+of it.
 
 Decided on 2027-01-01 (see Recommendation): pad the directory in version
 2, and do not support version 1.
@@ -320,6 +324,66 @@ more runs of that benchmark alone gave 8.5 and 9.7 ns, so it is the
 benchmark that is unsteady, not the code that is slower. The row is in
 "Write-path floor" in `docs/benchmarks.md`.
 
+### 8. Atomics on a read-only mapping: a third one, introduced by the fix
+
+Review of the pull request found that finding 7 had traded one undefined
+behaviour for another on the reader's side.
+
+`AtomicU64::from_ptr` requires, in its safety section, a pointer that is
+valid for both reads and writes. Every method of an atomic type is allowed
+to write, and the compiler may turn a load into something that does. A
+`StoreReader` maps the file read-only, on purpose (issue #6: a reader
+needs no write permission). So the reader was making atomics out of
+memory that must not be written. It worked, because a relaxed load is a
+plain `mov`, and it was wrong for the same reason the misaligned pointers
+were: the rule is the language's, not the machine's.
+
+What the reader does now:
+
+| Access | First fix | Now |
+| ------ | --------- | --- |
+| Any field, reader | `AtomicU32`/`AtomicU64` load | `ptr::read_volatile` of an aligned `u32` or `u64`, through a raw pointer |
+| Ordering, reader | the atomic's ordering | `fence(Acquire)` after the first sequence load and before the second |
+| Any field, writer | atomic store | atomic store, unchanged: the writer's mapping is read-write |
+| Header, reader | one field at a time | one field at a time; fixed fields once, changing fields compared with the fixed ones before use |
+| References into the mapping | none | none |
+
+A volatile load is exactly one load of that width at that address. The
+compiler may not drop it, repeat it or merge it with another. Both sides
+access each field at one width and one aligned address, so on the machines
+this compiles for (64-bit, with 64-bit atomics; anything else is a compile
+error) a load sees either the value before a store or the value after it,
+never a mixture. Which rows belong together is still the write sequence's
+job.
+
+**What this does and does not settle.** Rust's rules about data races are
+about threads of one program. A store by another process is not something
+the language describes at all, with atomics or without. So there is no
+form of cross-process shared memory that the language reference blesses.
+What can be done is to make no promise the other process can break: no
+references, no assumption that two loads agree, every load a real load,
+and a check (the sequence) that discards anything read while a write was
+open. That is the position this code is now in, and it is the usual one
+for shared memory. Within one process the question does not come up: a
+reader's view borrows the slab, so the borrow checker keeps it apart from
+the writer.
+
+**Miri.** The slab's access code now runs over plain memory as well as
+over a mapped file (`rondo/src/pure_buffer.rs`), which is what Miri needs.
+`just miri` runs those tests under a pinned nightly with
+`-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check`: every shape
+from 1 to 9 columns, ring writes and wrapping, the write protocol,
+recovery stopped at each store, corrupted headers and out-of-range
+indices. They pass. As a control, the directory padding was taken out and
+debug assertions turned off; Miri stopped at the first value with
+"constructing invalid value of type `&Atomic<u64>`: encountered an
+unaligned reference (required 8 byte alignment but found 4)", which is
+finding 2. Miri cannot model two processes, so it says nothing about the
+paragraph above.
+
+**Another machine.** The test suite runs on a native 64-bit ARM runner in
+CI, debug and release, including the writer-against-reader race test.
+
 <!--docz:findings:end-->
 
 <!--docz:conclusion:start-->
@@ -335,8 +399,12 @@ It was undefined in two ways:
 2. **Racing access** between the writer and a reader in another process.
    Also a Rust rule, and the normal case once `StoreReader` exists.
 
-Both had the same fix: start the data region on an 8-byte boundary, then
-read and write it as atomics. That is done on this branch, at no
+Both start from the same fix: put the data region on an 8-byte boundary.
+The writer then stores through atomics. A reader in another process loads
+with volatile reads of the same width and relies on the write sequence,
+because its mapping is read-only and an atomic may not be made of memory
+that cannot be written (finding 8, a third undefined behaviour that the
+first version of the fix introduced). That is done on this branch, at no
 measurable cost to the write path.
 
 <!--docz:conclusion:end-->
@@ -411,7 +479,8 @@ travels with this fix, to any version cut before it was added.
 So there is one layout and one code path:
 
 1. Version 2 pads the directory. Every slab is aligned.
-2. Timestamps and values are read and written through `AtomicU64`.
+2. Timestamps and values are stored through `AtomicU64` by the writer and
+   loaded with `ptr::read_volatile` by a reader (finding 8).
 3. A slab of any other version is refused on open, by the writer and by a
    reader, with an error that says the store has to be created again.
    There is no upgrade and no migration.
@@ -421,10 +490,9 @@ it has to be marked as one, so that the changelog says it.
 
 ### Left open
 
-- Miri would check both findings mechanically. It is not installed for the
-  pinned toolchain, and it cannot run code that maps files, so it would
-  need the slab's access code to be testable over a plain buffer.
-- Nothing here was measured on aarch64.
+- Miri checks the access code over plain memory (finding 8). It does not
+  run the code that maps files, and it cannot model a second process.
+- The tests run on aarch64 in CI. The benchmarks were not run there.
 
 <!--docz:recommendation:end-->
 
@@ -439,6 +507,9 @@ it has to be marked as one, so that the changelog says it.
   `SlabRef`, `Slab::begin_write`
 - [`std::ptr::read`, Safety](https://doc.rust-lang.org/std/ptr/fn.read.html#safety)
 - [Rust Reference, "Behavior considered undefined"](https://doc.rust-lang.org/reference/behavior-considered-undefined.html)
+- [`AtomicU64::from_ptr`, Safety](https://doc.rust-lang.org/std/sync/atomic/struct.AtomicU64.html#method.from_ptr)
+- [`std::ptr::read_volatile`](https://doc.rust-lang.org/std/ptr/fn.read_volatile.html)
+- [Miri](https://github.com/rust-lang/miri)
 - [`memmap2::Mmap`, Safety](https://docs.rs/memmap2/latest/memmap2/struct.Mmap.html#safety)
 
 <!--docz:references:end-->
