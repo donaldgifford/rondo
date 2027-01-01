@@ -136,6 +136,13 @@ mod field {
 /// Value of the pending slot field in a slab that has never been written.
 const NO_PENDING_SLOT: u32 = u32::MAX;
 
+/// Largest slab file this build creates or maps: 1 TiB.
+///
+/// A bound that no real schema comes near, so that a header or a schema
+/// with absurd numbers is refused by arithmetic instead of by the operating
+/// system, after it has been asked for the space.
+pub const MAX_SLAB_BYTES: u64 = 1 << 40;
+
 /// Loads a `u32` from a mapping that another process may be writing.
 ///
 /// # Safety
@@ -178,6 +185,24 @@ pub struct Geometry {
     pub interval_ns: u64,
 }
 
+impl Geometry {
+    /// Checks the shape and returns the size of the file it needs.
+    ///
+    /// Nothing is allocated or mapped: this is arithmetic, and it is checked
+    /// arithmetic, so a shape whose size does not fit in a `u64` is an error
+    /// like any other.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description of the problem if a dimension or the interval
+    /// is zero, if there are `u32::MAX` slots (that number marks "no slot"
+    /// in the header), or if the file would be larger than
+    /// [`MAX_SLAB_BYTES`].
+    pub fn file_size(&self) -> std::result::Result<u64, String> {
+        SlabLayout::new(self).map(|layout| layout.file_size as u64)
+    }
+}
+
 /// Helper for computing slab layout sizes and offsets.
 #[derive(Debug, Clone, Copy)]
 struct SlabLayout {
@@ -194,38 +219,73 @@ struct SlabLayout {
 }
 
 impl SlabLayout {
-    /// Computes the layout for a slab with the given parameters.
-    fn new(slot_count: u32, max_series: u32) -> Self {
-        let slot_count = slot_count as usize;
-        let max_series = max_series as usize;
+    /// Computes the layout for a slab of the given shape, or says what is
+    /// wrong with the shape. See [`Geometry::file_size`].
+    fn new(geometry: &Geometry) -> std::result::Result<Self, String> {
+        if geometry.slot_count == 0 {
+            return Err("slot count is zero".to_string());
+        }
+        if geometry.slot_count == NO_PENDING_SLOT {
+            return Err(format!("slot count {} is reserved", geometry.slot_count));
+        }
+        if geometry.max_series == 0 {
+            return Err("series limit is zero".to_string());
+        }
+        if geometry.interval_ns == 0 {
+            return Err("interval is zero".to_string());
+        }
 
-        // Series directory: max_series * 4 bytes per entry
-        let series_dir_size = max_series * SERIES_DIR_ENTRY_SIZE;
-        let series_dir_offset = HEADER_SIZE;
-        // Padded, so that every timestamp and value is 8-byte aligned whatever
+        // u64 throughout, so that the result does not depend on the size of
+        // usize, and checked, so that it cannot wrap.
+        let slot_count = u64::from(geometry.slot_count);
+        let max_series = u64::from(geometry.max_series);
+        let too_large = || {
+            format!(
+                "{} slots of {} series need more than the {MAX_SLAB_BYTES} bytes a slab may have",
+                geometry.slot_count, geometry.max_series
+            )
+        };
+        let bounded = |bytes: Option<u64>| bytes.filter(|&bytes| bytes <= MAX_SLAB_BYTES);
+
+        // Series directory: max_series * 4 bytes per entry, then padding so
+        // that every timestamp and value is 8-byte aligned whatever
         // max_series is. Atomic access to the data depends on it.
-        let data_region_offset = (series_dir_offset + series_dir_size).next_multiple_of(DATA_ALIGN);
+        let series_dir_offset = HEADER_SIZE as u64;
+        let data_region_offset = bounded(
+            max_series
+                .checked_mul(SERIES_DIR_ENTRY_SIZE as u64)
+                .and_then(|size| size.checked_add(series_dir_offset))
+                .and_then(|end| end.checked_next_multiple_of(DATA_ALIGN as u64)),
+        )
+        .ok_or_else(too_large)?;
 
         // Data region: timestamp column + value columns
-        let timestamp_column_size = slot_count * TIMESTAMP_SIZE;
-        let value_column_size = slot_count * VALUE_SIZE;
-        let total_value_columns_size = max_series * value_column_size;
+        let column_size =
+            bounded(slot_count.checked_mul(VALUE_SIZE as u64)).ok_or_else(too_large)?;
+        let value_columns_offset =
+            bounded(data_region_offset.checked_add(column_size)).ok_or_else(too_large)?;
+        let file_size = bounded(
+            max_series
+                .checked_mul(column_size)
+                .and_then(|size| size.checked_add(value_columns_offset)),
+        )
+        .ok_or_else(too_large)?;
 
-        let timestamp_column_offset = data_region_offset;
-        let value_columns_offset = timestamp_column_offset + timestamp_column_size;
-
-        let file_size = value_columns_offset + total_value_columns_size;
-
-        Self {
-            file_size,
-            series_dir_offset,
-            timestamp_column_offset,
-            value_columns_offset,
-            value_column_size,
-        }
+        // Everything is at most MAX_SLAB_BYTES, which fits a 64-bit usize.
+        let to_usize = |bytes: u64| usize::try_from(bytes).map_err(|_| too_large());
+        Ok(Self {
+            file_size: to_usize(file_size)?,
+            series_dir_offset: to_usize(series_dir_offset)?,
+            timestamp_column_offset: to_usize(data_region_offset)?,
+            value_columns_offset: to_usize(value_columns_offset)?,
+            value_column_size: to_usize(column_size)?,
+        })
     }
 
     /// Returns the byte offset for a specific value column.
+    ///
+    /// For a column below `max_series` this cannot overflow: the result is
+    /// below `file_size`.
     fn value_column_offset(&self, series_column: u32) -> usize {
         self.value_columns_offset + (series_column as usize * self.value_column_size)
     }
@@ -304,13 +364,42 @@ unsafe fn check_mapping(base: *const u8, len: usize, path: &str) -> Result<(Geom
         ));
     }
 
-    let layout = SlabLayout::new(geometry.slot_count, geometry.max_series);
+    let layout = SlabLayout::new(&geometry)
+        .map_err(|reason| corrupted(path, format!("invalid header: {reason}")))?;
     if len != layout.file_size {
         return Err(corrupted(
             path,
             format!(
                 "file size mismatch: {len} bytes, expected {}",
                 layout.file_size
+            ),
+        ));
+    }
+
+    // The two header fields that index into the file. A value outside the
+    // slab is never followed: see SlabRef::cursor and set_series_directory.
+    // SAFETY: As above.
+    let (cursor, series_count) = unsafe {
+        (
+            load_u32(base, field::WRITE_CURSOR),
+            load_u32(base, field::SERIES_COUNT),
+        )
+    };
+    if cursor >= geometry.slot_count {
+        return Err(corrupted(
+            path,
+            format!(
+                "write cursor {cursor} is outside the slab's {} slots",
+                geometry.slot_count
+            ),
+        ));
+    }
+    if series_count > geometry.max_series {
+        return Err(corrupted(
+            path,
+            format!(
+                "series count {series_count} is more than the slab's {} columns",
+                geometry.max_series
             ),
         ));
     }
@@ -383,18 +472,70 @@ impl SlabRef<'_> {
         self.geometry.interval_ns
     }
 
-    /// Returns the write cursor: the slot of the newest write.
+    /// Returns the write cursor as the header holds it: the slot of the
+    /// newest write.
+    ///
+    /// A slab's own writer only ever stores a valid slot here. The file is
+    /// still outside this process's control, so nothing indexes with this
+    /// value: see [`SlabRef::check_live`].
     #[must_use]
     pub fn write_cursor(&self) -> u32 {
         // SAFETY: The header is inside the mapping and the field is aligned.
         unsafe { load_u32(self.base, field::WRITE_CURSOR) }
     }
 
-    /// Returns the number of registered series.
+    /// The write cursor, for indexing: the header's value if it names a
+    /// slot, and 0 if it does not.
+    #[inline]
+    #[must_use]
+    pub fn cursor(&self) -> u32 {
+        let cursor = self.write_cursor();
+        if cursor < self.geometry.slot_count {
+            cursor
+        } else {
+            0
+        }
+    }
+
+    /// Returns the number of registered series, as the header holds it.
     #[must_use]
     pub fn series_count(&self) -> u32 {
         // SAFETY: The header is inside the mapping and the field is aligned.
         unsafe { load_u32(self.base, field::SERIES_COUNT) }
+    }
+
+    /// Checks the header fields that can change after a slab is opened.
+    ///
+    /// They were in range when the slab was opened, and a writer keeps them
+    /// so. A reader checks again before a query, because the file belongs to
+    /// another process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlabIoError::CorruptedSlab`] if the cursor does not name a
+    /// slot or the series count is more than the slab has columns.
+    pub fn check_live(&self, path: &str) -> Result<()> {
+        let cursor = self.write_cursor();
+        if cursor >= self.geometry.slot_count {
+            return Err(corrupted(
+                path,
+                format!(
+                    "write cursor {cursor} is outside the slab's {} slots",
+                    self.geometry.slot_count
+                ),
+            ));
+        }
+        let series_count = self.series_count();
+        if series_count > self.geometry.max_series {
+            return Err(corrupted(
+                path,
+                format!(
+                    "series count {series_count} is more than the slab's {} columns",
+                    self.geometry.max_series
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the column the series directory gives a series, or `None` if
@@ -408,7 +549,9 @@ impl SlabRef<'_> {
         // SAFETY: series_id is below max_series, so the entry is inside the
         // series directory, which is inside the mapping and 4-byte aligned.
         let column = unsafe { load_u32(self.base, offset) };
-        (column != u32::MAX).then_some(column)
+        // An entry that names no column of this slab is not handed out,
+        // whether it is the empty marker or anything else out of range.
+        (column < self.geometry.max_series).then_some(column)
     }
 
     /// Loads the write sequence: odd while a write is in progress.
@@ -427,10 +570,15 @@ impl SlabRef<'_> {
         unsafe { load_u32(self.base, field::PENDING_SLOT) }
     }
 
-    /// Reads a slot's timestamp. `slot_index` must be below `slot_count`.
+    /// Reads a slot's timestamp.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot_index` is not below `slot_count`.
     #[inline]
     #[must_use]
     pub fn read_timestamp(&self, slot_index: u32) -> u64 {
+        assert!(slot_index < self.geometry.slot_count);
         let offset = self.layout.timestamp_offset(slot_index);
         debug_assert!(offset.is_multiple_of(DATA_ALIGN));
         // SAFETY: The offset is an entry of the timestamp column for an
@@ -438,10 +586,19 @@ impl SlabRef<'_> {
         unsafe { load_u64(self.base, offset) }
     }
 
-    /// Reads one series' value in a slot. Both indices must be in bounds.
+    /// Reads one series' value in a slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot_index` is not below `slot_count` or `series_column`
+    /// not below `max_series`. An address inside the file is not enough: a
+    /// column past the last one would land in no column at all, and a slot
+    /// past the last one in the next column.
     #[inline]
     #[must_use]
     pub fn read_value(&self, slot_index: u32, series_column: u32) -> f64 {
+        assert!(slot_index < self.geometry.slot_count);
+        assert!(series_column < self.geometry.max_series);
         let offset = self.layout.value_offset(slot_index, series_column);
         debug_assert!(offset.is_multiple_of(DATA_ALIGN));
         // SAFETY: The offset is an entry of a value column for in-bounds
@@ -470,6 +627,11 @@ impl SlabRef<'_> {
     /// sequence load keeps the data loads from being moved before it, and the
     /// fence before the second keeps them from being moved after it. The
     /// writer's side is in [`Slab::begin_write`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot_index` is not below `slot_count` or `series_column`
+    /// not below `max_series`.
     #[must_use]
     pub fn read_slot(&self, slot_index: u32, series_column: u32) -> SlotRead {
         for _ in 0..READ_RETRIES {
@@ -492,7 +654,7 @@ impl SlabRef<'_> {
     /// Whether nothing has been written yet.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.read_timestamp(self.write_cursor()) == 0
+        self.read_timestamp(self.cursor()) == 0
     }
 
     /// Whether the ring has gone round at least once: the slot after the
@@ -503,14 +665,27 @@ impl SlabRef<'_> {
         if slot_count < 2 {
             return false;
         }
-        let next = (self.write_cursor() + 1) % slot_count;
-        self.read_timestamp(next) != 0
+        self.read_timestamp(self.slot_after(self.cursor())) != 0
+    }
+
+    /// The slot after `slot_index`, going round. `slot_index` must be below
+    /// `slot_count`, which keeps the sum from overflowing: there are fewer
+    /// than `u32::MAX` slots.
+    #[inline]
+    #[must_use]
+    pub fn slot_after(&self, slot_index: u32) -> u32 {
+        let next = slot_index + 1;
+        if next >= self.geometry.slot_count {
+            0
+        } else {
+            next
+        }
     }
 
     /// The timestamp of the newest write, if there is one.
     #[must_use]
     pub fn newest_timestamp(&self) -> Option<u64> {
-        let timestamp = self.read_timestamp(self.write_cursor());
+        let timestamp = self.read_timestamp(self.cursor());
         (timestamp != 0).then_some(timestamp)
     }
 
@@ -521,11 +696,15 @@ impl SlabRef<'_> {
     /// from an earlier look at the slab.
     #[must_use]
     pub fn oldest_timestamp(&self) -> Option<u64> {
-        let cursor = self.write_cursor();
-        let slot_count = self.slot_count();
-        (1..=slot_count)
-            .map(|offset| self.read_timestamp((cursor + offset) % slot_count))
-            .find(|&timestamp| timestamp != 0)
+        let mut slot_index = self.cursor();
+        for _ in 0..self.slot_count() {
+            slot_index = self.slot_after(slot_index);
+            let timestamp = self.read_timestamp(slot_index);
+            if timestamp != 0 {
+                return Some(timestamp);
+            }
+        }
+        None
     }
 }
 
@@ -659,8 +838,10 @@ impl Slab {
     ///
     /// # Errors
     ///
-    /// Returns an error if `lease` does not cover `path`, if the path
-    /// exists, or if the file cannot be created, sized or mapped.
+    /// Returns an error if `lease` does not cover `path`, if the shape is
+    /// refused (see [`Geometry::file_size`]), if the path exists, or if the
+    /// file cannot be created, sized or mapped. A refused shape creates no
+    /// file.
     pub fn create<P: AsRef<Path>>(
         path: P,
         lease: &Arc<WriterLease>,
@@ -684,7 +865,10 @@ impl Slab {
             max_series,
             interval_ns,
         };
-        let layout = SlabLayout::new(slot_count, max_series);
+        let layout = SlabLayout::new(&geometry).map_err(|reason| SlabIoError::InvalidGeometry {
+            path: path_str.clone(),
+            reason,
+        })?;
 
         let file = OpenOptions::new()
             .create_new(true)
@@ -1371,9 +1555,19 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn layout_of(slot_count: u32, max_series: u32) -> SlabLayout {
+        SlabLayout::new(&Geometry {
+            schema_hash: 0,
+            slot_count,
+            max_series,
+            interval_ns: 1,
+        })
+        .unwrap()
+    }
+
     #[test]
     fn test_slab_layout() {
-        let layout = SlabLayout::new(1000, 10);
+        let layout = layout_of(1000, 10);
 
         // Header: 64 bytes
         // Series dir: 10 * 4 = 40 bytes
@@ -2032,6 +2226,232 @@ mod tests {
         assert_eq!(slab.series_count(), 0);
     }
 
+    fn shape(slot_count: u32, max_series: u32, interval_ns: u64) -> Geometry {
+        Geometry {
+            schema_hash: 1,
+            slot_count,
+            max_series,
+            interval_ns,
+        }
+    }
+
+    #[test]
+    fn test_impossible_shapes_are_refused_by_arithmetic() {
+        // Zero anywhere.
+        assert!(shape(0, 4, 1).file_size().is_err());
+        assert!(shape(10, 0, 1).file_size().is_err());
+        assert!(shape(10, 4, 0).file_size().is_err());
+        // The slot count that means "no slot".
+        assert!(shape(u32::MAX, 1, 1).file_size().is_err());
+        // Products that do not fit in 64 bits, and ones that do but are
+        // past the limit.
+        assert!(shape(u32::MAX - 1, u32::MAX, 1).file_size().is_err());
+        assert!(shape(1_000_000_000, u32::MAX, 1).file_size().is_err());
+        assert!(shape(1 << 20, 1 << 20, 1).file_size().is_err());
+        assert!(shape(1, u32::MAX, 1).file_size().is_ok(), "48 GiB: allowed");
+
+        // Exactly at the limit, and one column past it.
+        // size = 64 + 4 * columns + 8 * slots * (columns + 1), columns even.
+        let columns: u32 = 1 << 16;
+        let fixed = 64 + 4 * u64::from(columns);
+        let per_slot = 8 * (u64::from(columns) + 1);
+        let slots = u32::try_from((MAX_SLAB_BYTES - fixed) / per_slot).unwrap();
+        let at = shape(slots, columns, 1).file_size().unwrap();
+        assert_eq!(at, fixed + per_slot * u64::from(slots));
+        assert!(at <= MAX_SLAB_BYTES && at + per_slot > MAX_SLAB_BYTES);
+        assert!(shape(slots + 1, columns, 1).file_size().is_err());
+
+        // The smallest slab there is.
+        assert_eq!(shape(1, 1, 1).file_size().unwrap(), 64 + 8 + 8 + 8);
+    }
+
+    #[test]
+    fn test_create_refuses_an_impossible_shape_without_making_a_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("impossible.slab");
+
+        for (slots, series, interval) in [
+            (0, 4, 1),
+            (10, 0, 1),
+            (10, 4, 0),
+            (u32::MAX, 1, 1),
+            (u32::MAX - 1, u32::MAX, 1),
+            (1 << 20, 1 << 20, 1),
+        ] {
+            let error = testing::create(&path, 1, slots, series, interval).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    crate::error::RondoError::SlabIo(SlabIoError::InvalidGeometry { .. })
+                ),
+                "{slots} x {series}: {error}"
+            );
+            assert!(!path.exists(), "{slots} x {series}");
+        }
+    }
+
+    #[test]
+    fn test_a_header_that_points_outside_the_file_is_refused() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("header.slab");
+        drop(three_rows(&path));
+        let good = snapshot(&path);
+
+        let cases: [(&str, usize, Vec<u8>); 9] = [
+            ("no slots", field::SLOT_COUNT, 0u32.to_ne_bytes().into()),
+            ("more slots", field::SLOT_COUNT, 11u32.to_ne_bytes().into()),
+            (
+                "reserved slots",
+                field::SLOT_COUNT,
+                u32::MAX.to_ne_bytes().into(),
+            ),
+            ("no columns", field::MAX_SERIES, 0u32.to_ne_bytes().into()),
+            (
+                "more columns",
+                field::MAX_SERIES,
+                u32::MAX.to_ne_bytes().into(),
+            ),
+            ("no interval", field::INTERVAL_NS, 0u64.to_ne_bytes().into()),
+            (
+                "cursor at end",
+                field::WRITE_CURSOR,
+                10u32.to_ne_bytes().into(),
+            ),
+            (
+                "cursor far",
+                field::WRITE_CURSOR,
+                u32::MAX.to_ne_bytes().into(),
+            ),
+            ("count over", field::SERIES_COUNT, 5u32.to_ne_bytes().into()),
+        ];
+        for (what, offset, bytes) in cases {
+            std::fs::write(&path, &good).unwrap();
+            patch_header(&path, offset, &bytes);
+            assert!(testing::open(&path).is_err(), "writer: {what}");
+            assert!(SlabView::open(&path).is_err(), "reader: {what}");
+        }
+
+        std::fs::write(&path, &good).unwrap();
+        testing::open(&path).unwrap();
+    }
+
+    #[test]
+    fn test_a_reader_does_not_follow_a_cursor_that_leaves_the_ring() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("live.slab");
+        let mut slab = three_rows(&path);
+        let view = SlabView::open(&path).unwrap();
+        assert!(view.view().check_live(view.path()).is_ok());
+
+        // Valid when the view was opened, not any more.
+        for cursor in [10, u32::MAX] {
+            slab.set_write_cursor(cursor);
+            let reader = view.view();
+            assert_eq!(reader.write_cursor(), cursor);
+            assert_eq!(reader.cursor(), 0);
+            assert!(reader.check_live(view.path()).is_err());
+            // None of these index with it.
+            assert!(!reader.is_empty());
+            assert_eq!(reader.newest_timestamp(), Some(1_000_000_000));
+            assert_eq!(reader.oldest_timestamp(), Some(2_000_000_000));
+            let _ = reader.has_wrapped();
+        }
+
+        slab.set_write_cursor(2);
+        slab.set_series_count(5);
+        assert!(view.view().check_live(view.path()).is_err());
+    }
+
+    /// A 10-slot, 4-column view to index out of.
+    fn small_view(temp_dir: &tempfile::TempDir) -> SlabView {
+        let path = temp_dir.path().join("small.slab");
+        drop(three_rows(&path));
+        SlabView::open(&path).unwrap()
+    }
+
+    #[test]
+    fn test_reads_inside_the_slab_are_allowed_up_to_the_last_index() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let view = small_view(&temp_dir);
+        let _ = view.view().read_timestamp(9);
+        let _ = view.view().read_value(9, 3);
+        let _ = view.view().read_slot(9, 3);
+        assert_eq!(view.view().series_column(4), None);
+        assert_eq!(view.view().series_column(u32::MAX), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "slot_index < self.geometry.slot_count")]
+    fn test_read_timestamp_panics_on_the_first_slot_past_the_end() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _ = small_view(&temp_dir).view().read_timestamp(10);
+    }
+
+    #[test]
+    #[should_panic(expected = "slot_index < self.geometry.slot_count")]
+    fn test_read_timestamp_panics_on_the_largest_slot() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _ = small_view(&temp_dir).view().read_timestamp(u32::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "slot_index < self.geometry.slot_count")]
+    fn test_read_value_panics_on_the_first_slot_past_the_end() {
+        // Slot 10 of column 0 is inside the file: it is slot 0 of column 1.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _ = small_view(&temp_dir).view().read_value(10, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "series_column < self.geometry.max_series")]
+    fn test_read_value_panics_on_the_first_column_past_the_end() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _ = small_view(&temp_dir).view().read_value(0, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "series_column < self.geometry.max_series")]
+    fn test_read_slot_panics_on_the_largest_column() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _ = small_view(&temp_dir).view().read_slot(0, u32::MAX);
+    }
+
+    #[test]
+    fn test_a_write_to_a_column_the_slab_lacks_changes_nothing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("column.slab");
+        let mut slab = three_rows(&path);
+        let before = snapshot(&path);
+
+        for column in [4, u32::MAX] {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut slot = slab.begin_write(7).unwrap();
+                slot.set_timestamp(8_000_000_000);
+                slot.set_value(0, 70.0);
+                slot.set_value(column, 71.0);
+                slot.commit();
+            }));
+            assert!(outcome.is_err(), "column {column} is refused");
+
+            // The write was abandoned as a whole: slot 7 is unwritten, the
+            // sequence is even, and no other byte moved.
+            assert_eq!(slab.view().write_seq() & 1, 0);
+            let mut after = snapshot(&path);
+            after[field::WRITE_SEQ..field::PENDING_SLOT + 4]
+                .copy_from_slice(&before[field::WRITE_SEQ..field::PENDING_SLOT + 4]);
+            assert_eq!(after, before, "column {column}");
+        }
+
+        for columns in [5, u32::MAX] {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut slot = slab.begin_write(1).unwrap();
+                slot.clear(columns);
+                slot.commit();
+            }));
+            assert!(outcome.is_err(), "clearing {columns} columns is refused");
+        }
+    }
+
     #[test]
     fn test_other_versions_are_refused() {
         for version in [1, SLAB_VERSION + 1] {
@@ -2049,7 +2469,7 @@ mod tests {
     #[test]
     fn test_data_is_aligned_for_any_series_limit() {
         for max_series in 1..=9 {
-            let layout = SlabLayout::new(10, max_series);
+            let layout = layout_of(10, max_series);
             assert!(layout.timestamp_column_offset >= HEADER_SIZE + max_series as usize * 4);
             assert_eq!(layout.timestamp_column_offset % DATA_ALIGN, 0);
             assert_eq!(layout.value_columns_offset % DATA_ALIGN, 0);
@@ -2058,8 +2478,8 @@ mod tests {
             }
         }
         // An odd limit leaves 4 bytes of padding after the directory.
-        assert_eq!(SlabLayout::new(10, 3).timestamp_column_offset, 80);
-        assert_eq!(SlabLayout::new(10, 4).timestamp_column_offset, 80);
+        assert_eq!(layout_of(10, 3).timestamp_column_offset, 80);
+        assert_eq!(layout_of(10, 4).timestamp_column_offset, 80);
     }
 
     #[test]

@@ -45,13 +45,15 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::error::{QueryError, Result, StoreError};
+use crate::error::{QueryError, Result};
 use crate::query::{QueryResult, analyze_coverage, select_tier};
 use crate::ring::RingIterator;
 use crate::schema::SchemaConfig;
 use crate::series::{SeriesHandle, SeriesRegistry};
 use crate::slab::{SlabRef, SlabView};
-use crate::store::{SERIES_INDEX_FILE, Store, TierInfo};
+use crate::store::{
+    SERIES_INDEX_FILE, Store, TierInfo, check_tier_geometry, handle_id, tier_geometry,
+};
 
 /// A read-only handle on a store. See the [module documentation](self).
 #[derive(Debug)]
@@ -87,18 +89,9 @@ impl StoreReader {
                 let slab_path = path
                     .join(format!("schema_{schema_index}"))
                     .join(format!("tier_{tier_index}.slab"));
+                let expected = tier_geometry(schema, hashes[schema_index], tier_index)?;
                 let slab = SlabView::open(&slab_path)?;
-                let found = slab.view().schema_hash();
-                if found != hashes[schema_index] {
-                    return Err(StoreError::CorruptedMetadata {
-                        reason: format!(
-                            "slab '{}' was made for schema hash {found:016x}, but meta.json records {:016x}",
-                            slab_path.display(),
-                            hashes[schema_index]
-                        ),
-                    }
-                    .into());
-                }
+                check_tier_geometry(&slab_path, slab.view().geometry(), expected)?;
                 schema_slabs.push(slab);
             }
             slabs.push(schema_slabs);
@@ -209,19 +202,35 @@ impl StoreReader {
         })
     }
 
-    /// The slab of a handle's schema at `tier`.
+    /// Refuses a handle this reader has not loaded.
+    ///
+    /// A handle's column indexes straight into a slab, and a handle can be
+    /// built by hand, so it is checked against the series index first. A
+    /// handle the writer issued after this reader last looked is refused
+    /// too, until [`StoreReader::refresh`] loads it.
+    fn check_handle(&self, handle: SeriesHandle) -> Result<()> {
+        if self.registry.contains(handle) {
+            Ok(())
+        } else {
+            Err(QueryError::InvalidSeriesHandle {
+                handle: handle_id(handle),
+            }
+            .into())
+        }
+    }
+
+    /// The slab of a handle's schema at `tier`, checked for a query.
     fn slab(&self, handle: SeriesHandle, tier: usize) -> Result<SlabRef<'_>> {
         let tiers = self
             .slabs
             .get(handle.schema_index)
             .map_or(&[][..], Vec::as_slice);
-        tiers.get(tier).map(SlabView::view).ok_or_else(|| {
-            QueryError::InvalidTier {
-                tier,
-                max_tiers: tiers.len(),
-            }
-            .into()
-        })
+        let slab = tiers.get(tier).ok_or(QueryError::InvalidTier {
+            tier,
+            max_tiers: tiers.len(),
+        })?;
+        slab.view().check_live(slab.path())?;
+        Ok(slab.view())
     }
 
     /// Queries a series from one tier.
@@ -239,6 +248,7 @@ impl StoreReader {
         start_ns: u64,
         end_ns: u64,
     ) -> Result<QueryResult<'_>> {
+        self.check_handle(handle)?;
         let slab = self.slab(handle, tier)?;
         if start_ns >= end_ns {
             return Err(QueryError::InvalidTimeRange {
@@ -253,7 +263,7 @@ impl StoreReader {
         let (_, may_be_incomplete) = analyze_coverage(oldest, newest, start_ns, end_ns);
 
         Ok(QueryResult::new(
-            RingIterator::live(slab, handle.column, start_ns, end_ns),
+            RingIterator::live(slab, handle.column, start_ns, end_ns)?,
             tier,
             (oldest, newest),
             (start_ns, end_ns),
@@ -282,6 +292,7 @@ impl StoreReader {
             .into());
         }
 
+        self.check_handle(handle)?;
         let tiers = self
             .slabs
             .get(handle.schema_index)

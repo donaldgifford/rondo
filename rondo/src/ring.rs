@@ -65,17 +65,8 @@ impl RingBuffer {
     /// # }
     /// ```
     pub fn new(slab: Slab) -> Self {
-        let write_cursor = slab.write_cursor();
-
-        // Detect if wrapping has occurred by checking if the slot after cursor has data
-        let has_wrapped = if write_cursor == 0 {
-            // If cursor is at 0, check if slot 1 has data (would indicate we wrapped)
-            slab.slot_count() > 1 && slab.read_timestamp(1) != 0
-        } else {
-            // If cursor > 0, check if the slot after cursor has data
-            let next_slot = (write_cursor + 1) % slab.slot_count();
-            slab.read_timestamp(next_slot) != 0
-        };
+        // Wrapping has occurred if the slot after the cursor holds data.
+        let has_wrapped = slab.view().has_wrapped();
 
         Self {
             slab,
@@ -109,6 +100,21 @@ impl RingBuffer {
         (slot_index, interval_index * interval_ns)
     }
 
+    /// Refuses a column the slab does not have.
+    #[inline]
+    fn check_column(&self, series_column: u32) -> Result<()> {
+        let max_series = self.slab.max_series();
+        if series_column < max_series {
+            Ok(())
+        } else {
+            Err(RecordError::InvalidColumn {
+                column: series_column,
+                max_series,
+            }
+            .into())
+        }
+    }
+
     /// How many columns of a slot have to be reset before a write at
     /// `timestamp_ns`, in the interval that starts at `interval_start_ns`.
     /// Zero if none.
@@ -136,9 +142,13 @@ impl RingBuffer {
 
         // Columns are handed out from 0 as series are registered. A slab
         // driven without a registry reports no series, so clear them all.
+        // The count is only ever stored after it was checked against this
+        // slab (Slab::set_series_directory); the bound here is for a file
+        // that something else wrote to.
+        let max_series = self.slab.max_series();
         let registered = self.slab.series_count();
-        if registered == 0 {
-            self.slab.max_series()
+        if registered == 0 || registered > max_series {
+            max_series
         } else {
             registered
         }
@@ -192,8 +202,10 @@ impl RingBuffer {
             .into());
         }
 
+        self.check_column(series_column)?;
+
         let (slot_index, interval_start_ns) = self.locate(timestamp_ns);
-        let current_cursor = self.slab.write_cursor();
+        let current_cursor = self.slab.view().cursor();
 
         // Check for wraparound: if new slot is less than cursor, we've wrapped
         if slot_index < current_cursor && !self.has_wrapped {
@@ -269,8 +281,13 @@ impl RingBuffer {
             }
         }
 
+        // The whole batch is checked before any of it is written.
+        for &(series_column, _) in entries {
+            self.check_column(series_column)?;
+        }
+
         let (slot_index, interval_start_ns) = self.locate(timestamp_ns);
-        let current_cursor = self.slab.write_cursor();
+        let current_cursor = self.slab.view().cursor();
 
         // Check for wraparound
         if slot_index < current_cursor && !self.has_wrapped {
@@ -338,6 +355,15 @@ impl RingBuffer {
             .into());
         }
 
+        let max_series = self.slab.max_series();
+        if series_column >= max_series {
+            return Err(QueryError::InvalidColumn {
+                column: series_column,
+                max_series,
+            }
+            .into());
+        }
+
         Ok(RingIterator::new(self, series_column, start_ns, end_ns))
     }
 
@@ -353,30 +379,16 @@ impl RingBuffer {
             return None;
         }
 
-        let cursor = self.slab.write_cursor();
-        let slot_count = self.slab.slot_count();
-
         if self.has_wrapped {
             // When wrapped, oldest data is after the cursor. Scan forward
-            // from cursor+1 to find the first non-zero timestamp (slots may
+            // from there to find the first non-zero timestamp (slots may
             // be uninitialized if the buffer hasn't been fully filled).
-            for offset in 1..=slot_count {
-                let slot = (cursor + offset) % slot_count;
-                let timestamp = self.slab.read_timestamp(slot);
-                if timestamp != 0 {
-                    return Some(timestamp);
-                }
-            }
-            None
+            self.slab.view().oldest_timestamp()
         } else {
             // When not wrapped, find the first non-zero timestamp
-            for slot in 0..slot_count {
-                let timestamp = self.slab.read_timestamp(slot);
-                if timestamp != 0 {
-                    return Some(timestamp);
-                }
-            }
-            None
+            (0..self.slab.slot_count())
+                .map(|slot| self.slab.read_timestamp(slot))
+                .find(|&timestamp| timestamp != 0)
         }
     }
 
@@ -390,13 +402,7 @@ impl RingBuffer {
             return None;
         }
 
-        let cursor = self.slab.write_cursor();
-        let timestamp = self.slab.read_timestamp(cursor);
-        if timestamp != 0 {
-            Some(timestamp)
-        } else {
-            None
-        }
+        self.slab.view().newest_timestamp()
     }
 
     /// Returns whether the ring buffer is empty.
@@ -405,8 +411,7 @@ impl RingBuffer {
     ///
     /// `true` if no writes have been performed yet.
     pub fn is_empty(&self) -> bool {
-        let cursor = self.slab.write_cursor();
-        self.slab.read_timestamp(cursor) == 0
+        self.slab.view().is_empty()
     }
 
     /// Returns whether the ring buffer has wrapped around.
@@ -456,7 +461,6 @@ pub struct RingIterator<'a> {
     end_ns: u64,
     current_slot: u32,
     slots_remaining: u32,
-    slot_count: u32,
     /// Whether another process may be writing while this iterates.
     live: bool,
     contended: u32,
@@ -467,13 +471,13 @@ impl<'a> RingIterator<'a> {
     fn new(ring: &'a RingBuffer, series_column: u32, start_ns: u64, end_ns: u64) -> Self {
         let slab = ring.slab.view();
         let slot_count = slab.slot_count();
-        let cursor = slab.write_cursor();
+        let cursor = slab.cursor();
 
         let (current_slot, slots_remaining) = if ring.is_empty() {
             (0, 0)
         } else if ring.has_wrapped {
             // When wrapped, start from the oldest slot.
-            ((cursor + 1) % slot_count, slot_count)
+            (slab.slot_after(cursor), slot_count)
         } else {
             // When not wrapped, start from slot 0.
             (0, cursor + 1)
@@ -486,7 +490,6 @@ impl<'a> RingIterator<'a> {
             end_ns,
             current_slot,
             slots_remaining,
-            slot_count,
             live: false,
             contended: 0,
         }
@@ -499,22 +502,30 @@ impl<'a> RingIterator<'a> {
     /// not the ring has wrapped. Each slot is read with
     /// [`SlabRef::read_slot`], so a timestamp is never paired with a value
     /// from another write.
-    #[must_use]
-    pub fn live(slab: SlabRef<'a>, series_column: u32, start_ns: u64, end_ns: u64) -> Self {
-        let slot_count = slab.slot_count();
-        let cursor = slab.write_cursor();
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::InvalidColumn`] if the slab has no such column.
+    pub fn live(slab: SlabRef<'a>, series_column: u32, start_ns: u64, end_ns: u64) -> Result<Self> {
+        let max_series = slab.max_series();
+        if series_column >= max_series {
+            return Err(QueryError::InvalidColumn {
+                column: series_column,
+                max_series,
+            }
+            .into());
+        }
 
-        Self {
+        Ok(Self {
             slab,
             series_column,
             start_ns,
             end_ns,
-            current_slot: (cursor + 1) % slot_count,
-            slots_remaining: slot_count,
-            slot_count,
+            current_slot: slab.slot_after(slab.cursor()),
+            slots_remaining: slab.slot_count(),
             live: true,
             contended: 0,
-        }
+        })
     }
 
     /// How many slots were left out so far because the writer kept changing
@@ -531,7 +542,7 @@ impl Iterator for RingIterator<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         while self.slots_remaining > 0 {
             let slot = self.current_slot;
-            self.current_slot = (self.current_slot + 1) % self.slot_count;
+            self.current_slot = self.slab.slot_after(slot);
             self.slots_remaining -= 1;
 
             let (timestamp, value) = if self.live {

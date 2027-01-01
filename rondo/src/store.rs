@@ -78,13 +78,13 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::consolidate::ConsolidationEngine;
-use crate::error::{QueryError, Result, StoreError};
+use crate::error::{QueryError, RecordError, Result, SchemaError, StoreError};
 use crate::lease::WriterLease;
 use crate::query::{QueryResult, analyze_coverage, select_tier};
 use crate::ring::RingBuffer;
 use crate::schema::SchemaConfig;
 use crate::series::{SeriesHandle, SeriesRegistry};
-use crate::slab::Slab;
+use crate::slab::{Geometry, Slab};
 
 /// Metadata file format version.
 const METADATA_VERSION: u32 = 1;
@@ -156,6 +156,86 @@ struct SchemaWithHash {
     hash: u64,
 }
 
+/// The shape the slab of one tier must have, from its schema.
+///
+/// Used to create a slab, and to check one that is opened: the schema hash
+/// alone is the same for every tier of a schema, so it cannot tell a slab
+/// that is in another tier's place.
+///
+/// # Errors
+///
+/// Returns [`SchemaError::InvalidTierConfig`] if the tier's numbers do not
+/// fit the slab format, or describe a slab that cannot exist.
+pub(crate) fn tier_geometry(
+    schema: &SchemaConfig,
+    schema_hash: u64,
+    tier_index: usize,
+) -> Result<Geometry> {
+    let invalid = |reason: String| SchemaError::InvalidTierConfig {
+        reason: format!("schema '{}', tier {tier_index}: {reason}", schema.name),
+    };
+
+    let tier = schema
+        .tiers
+        .get(tier_index)
+        .ok_or_else(|| invalid("no such tier".to_string()))?;
+    let slot_count = u32::try_from(tier.slot_count())
+        .map_err(|_| invalid(format!("{} slots do not fit the format", tier.slot_count())))?;
+    let interval_ns = tier.interval_ns().ok_or_else(|| {
+        invalid(format!(
+            "interval {:?} does not fit in 64 bits of nanoseconds",
+            tier.interval
+        ))
+    })?;
+
+    let geometry = Geometry {
+        schema_hash,
+        slot_count,
+        max_series: schema.max_series,
+        interval_ns,
+    };
+    geometry.file_size().map_err(invalid)?;
+    Ok(geometry)
+}
+
+/// Checks that an opened slab has the shape its tier says it must.
+pub(crate) fn check_tier_geometry(
+    slab_path: &Path,
+    found: Geometry,
+    expected: Geometry,
+) -> Result<()> {
+    if found == expected {
+        return Ok(());
+    }
+    let reason = if found.schema_hash != expected.schema_hash {
+        format!(
+            "slab '{}' was made for schema hash {:016x}, but meta.json records {:016x}",
+            slab_path.display(),
+            found.schema_hash,
+            expected.schema_hash
+        )
+    } else {
+        format!(
+            "slab '{}' has {} slots of {} ns and {} columns, but meta.json gives its tier {} \
+             slots of {} ns and {} columns",
+            slab_path.display(),
+            found.slot_count,
+            found.interval_ns,
+            found.max_series,
+            expected.slot_count,
+            expected.interval_ns,
+            expected.max_series
+        )
+    };
+    Err(StoreError::CorruptedMetadata { reason }.into())
+}
+
+/// Packs a handle into the number the handle errors carry: the schema index
+/// in the high half, the column in the low half.
+pub(crate) fn handle_id(handle: SeriesHandle) -> u64 {
+    ((handle.schema_index as u64) << 32) | u64::from(handle.column)
+}
+
 impl Store {
     /// Creates a new store or opens an existing one at the given path.
     ///
@@ -204,6 +284,14 @@ impl Store {
             schema.validate()?;
         }
 
+        // Every slab's shape is worked out before anything is created, so
+        // that a schema no slab can hold leaves nothing behind.
+        for schema in &schemas {
+            for tier_index in 0..schema.tiers.len() {
+                tier_geometry(schema, schema.stable_hash(), tier_index)?;
+            }
+        }
+
         // The directory has to exist to hold the lock file. Creating it is
         // harmless if another writer turns out to own the store.
         fs::create_dir_all(&path).map_err(|e| StoreError::DirectoryAccess {
@@ -245,16 +333,11 @@ impl Store {
         for (schema_index, schema) in schemas.iter().enumerate() {
             let mut schema_rings = Vec::with_capacity(schema.tiers.len());
 
-            for (tier_index, tier) in schema.tiers.iter().enumerate() {
+            for tier_index in 0..schema.tiers.len() {
                 let slab_path = path
                     .join(format!("schema_{}", schema_index))
                     .join(format!("tier_{}.slab", tier_index));
-
-                #[allow(clippy::cast_possible_truncation)] // slot_count validated by TierConfig
-                let slot_count = tier.slot_count() as u32;
-                #[allow(clippy::cast_possible_truncation)]
-                // Duration nanos fit in u64 for practical intervals
-                let interval_ns = tier.interval.as_nanos() as u64;
+                let geometry = tier_geometry(schema, schema.stable_hash(), tier_index)?;
 
                 // No meta.json means an earlier attempt to create this store
                 // did not finish, and no reader can have opened it. What it
@@ -274,10 +357,10 @@ impl Store {
                 let slab = Slab::create(
                     slab_path,
                     &lease,
-                    schema.stable_hash(),
-                    slot_count,
-                    schema.max_series,
-                    interval_ns,
+                    geometry.schema_hash,
+                    geometry.slot_count,
+                    geometry.max_series,
+                    geometry.interval_ns,
                 )?;
 
                 schema_rings.push(RingBuffer::new(slab));
@@ -366,6 +449,21 @@ impl Store {
     /// Reads the schemas an existing store records, and the hash of each.
     pub(crate) fn read_schemas(path: &Path) -> Result<(Vec<SchemaConfig>, Vec<u64>)> {
         let metadata = Self::read_metadata(path)?;
+        for stored in &metadata.schemas {
+            // What meta.json says is taken as the shape of every slab, so it
+            // is held to the same rules as a schema that is passed in.
+            stored.config.validate()?;
+            let hash = stored.config.stable_hash();
+            if hash != stored.hash {
+                return Err(StoreError::CorruptedMetadata {
+                    reason: format!(
+                        "schema '{}' hashes to {hash:016x}, but meta.json records {:016x}",
+                        stored.config.name, stored.hash
+                    ),
+                }
+                .into());
+            }
+        }
         Ok(metadata
             .schemas
             .into_iter()
@@ -468,18 +566,9 @@ impl Store {
                     .join(format!("schema_{}", schema_index))
                     .join(format!("tier_{}.slab", tier_index));
 
+                let expected = tier_geometry(schema, hashes[schema_index], tier_index)?;
                 let slab = Slab::open(&slab_path, &lease)?;
-                if slab.schema_hash() != hashes[schema_index] {
-                    return Err(StoreError::CorruptedMetadata {
-                        reason: format!(
-                            "slab '{}' was made for schema hash {:016x}, but meta.json records {:016x}",
-                            slab_path.display(),
-                            slab.schema_hash(),
-                            hashes[schema_index]
-                        ),
-                    }
-                    .into());
-                }
+                check_tier_geometry(&slab_path, slab.geometry(), expected)?;
                 schema_rings.push(RingBuffer::new(slab));
             }
 
@@ -598,7 +687,15 @@ impl Store {
     /// ```
     #[inline]
     pub fn record(&mut self, handle: SeriesHandle, value: f64, timestamp_ns: u64) -> Result<()> {
-        // Write to the highest resolution tier (tier 0) for this schema
+        if !self.registry.contains(handle) {
+            return Err(RecordError::InvalidHandle {
+                handle: handle_id(handle),
+            }
+            .into());
+        }
+
+        // Write to the highest resolution tier (tier 0) for this schema. The
+        // handle names a schema of this store, and a schema has a tier.
         self.rings[handle.schema_index][0].write(handle.column, value, timestamp_ns)
     }
 
@@ -635,6 +732,31 @@ impl Store {
         entries: &[(SeriesHandle, f64)],
         timestamp_ns: u64,
     ) -> Result<()> {
+        // Everything that can refuse the batch is checked first, so that a
+        // batch is recorded whole or not at all: the timestamp, every handle
+        // and every value.
+        if timestamp_ns == 0 {
+            return Err(RecordError::InvalidTimestamp {
+                timestamp: timestamp_ns,
+            }
+            .into());
+        }
+        for &(handle, value) in entries {
+            if !self.registry.contains(handle) {
+                return Err(RecordError::InvalidHandle {
+                    handle: handle_id(handle),
+                }
+                .into());
+            }
+            if value.is_infinite() {
+                return Err(RecordError::InvalidValue {
+                    value,
+                    reason: "infinite values are not allowed".to_string(),
+                }
+                .into());
+            }
+        }
+
         // Group entries by schema index
         let mut schema_groups: HashMap<usize, Vec<(u32, f64)>> = HashMap::new();
 
@@ -750,6 +872,13 @@ impl Store {
         start_ns: u64,
         end_ns: u64,
     ) -> Result<QueryResult<'_>> {
+        if !self.registry.contains(handle) {
+            return Err(QueryError::InvalidSeriesHandle {
+                handle: handle_id(handle),
+            }
+            .into());
+        }
+
         // Validate tier index
         let schema = &self.schemas[handle.schema_index];
         if tier >= schema.tiers.len() {
@@ -854,6 +983,13 @@ impl Store {
             return Err(QueryError::InvalidTimeRange {
                 start: start_ns,
                 end: end_ns,
+            }
+            .into());
+        }
+
+        if !self.registry.contains(handle) {
+            return Err(QueryError::InvalidSeriesHandle {
+                handle: handle_id(handle),
             }
             .into());
         }

@@ -168,6 +168,15 @@ pub enum RecordError {
         reason: String,
     },
 
+    /// A column that the ring buffer's slab does not have.
+    #[error("series column {column} is out of range: the slab has {max_series} columns")]
+    InvalidColumn {
+        /// The column asked for.
+        column: u32,
+        /// The number of columns the slab has.
+        max_series: u32,
+    },
+
     /// Write would exceed the ring buffer bounds.
     #[error("write would exceed ring buffer capacity")]
     BufferOverflow,
@@ -199,6 +208,15 @@ pub enum QueryError {
     InvalidSeriesHandle {
         /// The invalid handle.
         handle: u64,
+    },
+
+    /// A column that the ring buffer's slab does not have.
+    #[error("series column {column} is out of range: the slab has {max_series} columns")]
+    InvalidColumn {
+        /// The column asked for.
+        column: u32,
+        /// The number of columns the slab has.
+        max_series: u32,
     },
 
     /// No data available for the requested time range.
@@ -322,6 +340,15 @@ pub enum SlabIoError {
         /// The slab file path.
         path: String,
         /// Why the interrupted write could not be identified or undone.
+        reason: String,
+    },
+
+    /// A slab shape that cannot be created.
+    #[error("cannot create slab '{path}': {reason}")]
+    InvalidGeometry {
+        /// The slab file path.
+        path: String,
+        /// What is wrong with the shape.
         reason: String,
     },
 
