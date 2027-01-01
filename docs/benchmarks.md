@@ -127,3 +127,54 @@ Benchmark groups:
 - `record/series_count/{1,10,30,100}` — Scaling with series count
 - `record_batch/series_count/{1,10,30,100}` — Batch write performance
 - `record/30_series_throughput` — Realistic VMM workload throughput
+
+### Write-path floor
+
+The cost of `record()` when nothing else is in the way, from these
+benchmarks. Each entry is a change that moved it, so a later regression can
+be told from a known one. The benchmarks start a new slot on every
+iteration, which is the worst case for a write.
+
+| Date | Change | `record`, 1 series | `record`, 30 series | `record_batch`, 30 series |
+| ---- | ------ | ------------------ | ------------------- | ------------------------- |
+| 2026-12-31 | Baseline (`main` at `d197575`) | 6.4 ns | 6.1 ns each | 494 ns |
+| 2026-12-31 | Clear a reused slot before writing to it | 8.5 ns | 9.1 ns each | 515 ns |
+| 2026-12-31 | Write sequence on every write (slab format 2) | 8.9 ns | 8.9 ns each | 506 ns |
+| 2027-01-01 | Data region aligned, timestamps and values stored as atomics (slab format 2) | 8.6 ns | 8.7 ns each | 512 ns |
+
+Measured on x86_64 Linux 6.18, Rust 1.101, with
+`cargo bench -p rondo --bench record -- --warm-up-time 1 --measurement-time 3`.
+
+**2026-12-31, clearing a reused slot.** Before this change a series that
+stopped being written came back one lap of the ring later, with its old
+values under new timestamps. The first write to a slot in a new interval
+now resets the slot's series columns. The floor rose by about 3 ns a
+`record()` call and about 4% for `record_batch`, and that was accepted as
+the price of correct data. The 4% is the clearing. The 3 ns is paid even by
+calls that skip the clearing, and its cause was not found; see
+[INV-0001](investigation/0001-reading-a-rondo-store-from-a-second-process.md),
+finding 4.
+
+**2026-12-31, the write sequence.** Every write now stores a sequence
+number to the slab header before and after it, so that a reader in another
+process can tell a slot is being changed. Measured against the run just
+before it (9.0 ns, 9.0 ns each, 497 ns), every figure moved by less than
+2.5% in one direction or the other, which is this benchmark's run-to-run
+noise: the two rows above were taken a few hours apart and differ by as
+much with no change between them. The floor did not rise. Measured on
+x86_64 only; see INV-0001, finding 3.
+
+**2027-01-01, aligned data and atomic stores.** The series directory is
+padded so that the data region starts on an 8-byte boundary, and every
+timestamp and value is stored with a relaxed atomic store instead of a
+plain one (INV-0002). Two full runs against the same baseline: `record`
+of several series came out 5% to 9% faster both times, `record_batch`
+within 2.5% either way. The 1-series `record` benchmark read 13.1 ns in
+one run and 8.5, 9.7 and 8.6 ns in three others with no change between
+them, so that one figure is not steady enough to carry a conclusion. The
+floor did not rise. Part of the gain may be the layout: the benchmark's
+1-series store has `max_series` 11, which put every value 4 bytes off an
+8-byte boundary before this change.
+
+This does not change the p99 figures of Benchmark A, which are bounded by
+the timer's resolution (about 41 ns).

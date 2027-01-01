@@ -79,6 +79,7 @@ pub mod consolidate;
 pub mod error;
 pub mod export;
 pub mod query;
+pub mod reader;
 #[cfg(feature = "prometheus-remote-write")]
 pub mod remote_write;
 pub mod ring;
@@ -90,6 +91,7 @@ pub mod store;
 // Re-export primary API types at crate root for convenience.
 pub use error::{Result, RondoError};
 pub use query::QueryResult;
+pub use reader::StoreReader;
 pub use schema::{ConsolidationFn, LabelMatcher, SchemaConfig, TierConfig};
 pub use series::SeriesHandle;
 pub use store::{Store, TierInfo};

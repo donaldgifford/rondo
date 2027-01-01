@@ -443,10 +443,17 @@ impl SeriesRegistry {
         let json = serde_json::to_string_pretty(&index)
             .map_err(crate::error::StoreError::MetadataSerialize)?;
 
-        std::fs::write(path, json).map_err(|e| crate::error::StoreError::DirectoryAccess {
-            path: "series_index.bin".to_string(),
-            source: e,
-        })?;
+        // Write beside the index and rename over it, so that a reader in
+        // another process sees the old index or the new one, never part of one.
+        let path = path.as_ref();
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(".tmp");
+        std::fs::write(&temp, json)
+            .and_then(|()| std::fs::rename(&temp, path))
+            .map_err(|e| crate::error::StoreError::DirectoryAccess {
+                path: path.display().to_string(),
+                source: e,
+            })?;
 
         Ok(())
     }

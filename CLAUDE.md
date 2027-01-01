@@ -51,6 +51,7 @@ Shared dependencies are declared in `[workspace.dependencies]` in the root `Carg
 The storage engine is built around these core abstractions (see `docs/MVP.md` for full spec):
 
 - **Store** — Top-level handle; opens a directory, owns schemas and series
+- **StoreReader** — Read-only handle for a process that does not own the store (`reader.rs`); maps slabs read-only, takes schemas from `meta.json`, has no write methods
 - **Schema** — Defines retention tiers and consolidation functions for a class of metrics
 - **Series** — Individual time-series identified by name + dimensional labels (e.g., `vcpu_steal_ns{instance="vm-abc", vcpu="0"}`)
 - **Slab** — Memory-mapped file backing a tier; fixed-size ring buffer with columnar layout
@@ -59,6 +60,8 @@ The storage engine is built around these core abstractions (see `docs/MVP.md` fo
 **Key design constraints:**
 
 - Single-writer assumption (no locking on hot path)
+- Readers in other processes are kept consistent by the slab's write sequence (`write_seq`, a seqlock): every change to a slot goes between `Slab::begin_write` and `Slab::end_write`. A new write path must do the same
+- A change to the write path gets a row in "Write-path floor" in `docs/benchmarks.md`
 - Zero heap allocation on the `record()` write path
 - No background threads — caller drives all maintenance via `consolidate()`
 - Fixed, bounded storage size determined by schema configuration

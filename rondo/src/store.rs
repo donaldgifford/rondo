@@ -78,7 +78,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::consolidate::ConsolidationEngine;
 use crate::error::{QueryError, Result, StoreError};
-use crate::query::{QueryResult, analyze_coverage};
+use crate::query::{QueryResult, analyze_coverage, select_tier};
 use crate::ring::RingBuffer;
 use crate::schema::SchemaConfig;
 use crate::series::{SeriesHandle, SeriesRegistry};
@@ -91,7 +91,7 @@ const METADATA_VERSION: u32 = 1;
 const METADATA_FILE: &str = "meta.json";
 
 /// Name of the series index file in the store directory.
-const SERIES_INDEX_FILE: &str = "series_index.bin";
+pub(crate) const SERIES_INDEX_FILE: &str = "series_index.bin";
 
 /// Top-level store handle for rondo time-series storage.
 ///
@@ -200,7 +200,7 @@ impl Store {
         }
 
         if path.exists() {
-            Self::open_existing(path, schemas)
+            Self::open_with_schemas(path, schemas)
         } else {
             Self::create_new(path, schemas)
         }
@@ -290,9 +290,53 @@ impl Store {
         })
     }
 
-    /// Opens an existing store directory.
-    fn open_existing(path: PathBuf, schemas: Vec<SchemaConfig>) -> Result<Self> {
-        // Read and validate metadata
+    /// Opens an existing store with the schemas recorded in it.
+    ///
+    /// A store is self-describing: `meta.json` holds its schemas. Use this
+    /// when the program did not create the store and has no schema of its
+    /// own to check it against, such as a reader in another process or a
+    /// tool that inspects stores. [`Store::open`] is for a program that
+    /// brings its schemas and wants a mismatch reported.
+    ///
+    /// The slab files are checked against the hashes in `meta.json`, so a
+    /// store whose parts do not belong together is still refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no store at `path`, if its metadata
+    /// cannot be read or has an unsupported version, or if a slab file is
+    /// missing, corrupted, or was made for a different schema.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use rondo::store::Store;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let store = Store::open_existing("./vmm_metrics")?;
+    /// for handle in store.handles() {
+    ///     println!("{:?}", store.series_info(&handle));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn open_existing<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let (schemas, hashes) = Self::read_schemas(&path)?;
+        Self::open_slabs(path, schemas, &hashes)
+    }
+
+    /// Reads the schemas an existing store records, and the hash of each.
+    pub(crate) fn read_schemas(path: &Path) -> Result<(Vec<SchemaConfig>, Vec<u64>)> {
+        let metadata = Self::read_metadata(path)?;
+        Ok(metadata
+            .schemas
+            .into_iter()
+            .map(|stored| (stored.config, stored.hash))
+            .unzip())
+    }
+
+    /// Reads and version-checks a store's `meta.json`.
+    fn read_metadata(path: &Path) -> Result<StoreMetadata> {
         let metadata_path = path.join(METADATA_FILE);
         let metadata_json =
             fs::read_to_string(&metadata_path).map_err(|e| StoreError::DirectoryAccess {
@@ -303,7 +347,6 @@ impl Store {
         let metadata: StoreMetadata =
             serde_json::from_str(&metadata_json).map_err(StoreError::MetadataSerialize)?;
 
-        // Validate metadata version
         if metadata.version != METADATA_VERSION {
             return Err(StoreError::CorruptedMetadata {
                 reason: format!(
@@ -313,6 +356,13 @@ impl Store {
             }
             .into());
         }
+
+        Ok(metadata)
+    }
+
+    /// Opens an existing store directory, checking it against `schemas`.
+    fn open_with_schemas(path: PathBuf, schemas: Vec<SchemaConfig>) -> Result<Self> {
+        let metadata = Self::read_metadata(&path)?;
 
         // Validate schema count matches
         if schemas.len() != metadata.schemas.len() {
@@ -351,6 +401,15 @@ impl Store {
             }
         }
 
+        let hashes: Vec<u64> = metadata.schemas.iter().map(|stored| stored.hash).collect();
+        Self::open_slabs(path, schemas, &hashes)
+    }
+
+    /// Opens the slab files and series index of an existing store.
+    ///
+    /// `hashes` are the schema hashes recorded in `meta.json`, one per
+    /// schema; each slab must carry its schema's.
+    fn open_slabs(path: PathBuf, schemas: Vec<SchemaConfig>, hashes: &[u64]) -> Result<Self> {
         // Open existing slab files
         let mut rings = Vec::with_capacity(schemas.len());
 
@@ -362,7 +421,18 @@ impl Store {
                     .join(format!("schema_{}", schema_index))
                     .join(format!("tier_{}.slab", tier_index));
 
-                let slab = Slab::open(slab_path)?;
+                let slab = Slab::open(&slab_path)?;
+                if slab.schema_hash() != hashes[schema_index] {
+                    return Err(StoreError::CorruptedMetadata {
+                        reason: format!(
+                            "slab '{}' was made for schema hash {:016x}, but meta.json records {:016x}",
+                            slab_path.display(),
+                            slab.schema_hash(),
+                            hashes[schema_index]
+                        ),
+                    }
+                    .into());
+                }
                 schema_rings.push(RingBuffer::new(slab));
             }
 
@@ -726,37 +796,22 @@ impl Store {
         }
 
         let schema = &self.schemas[handle.schema_index];
-        let mut selected_tier = 0;
-        let mut best_coverage = false;
-
-        // Find the best tier based on retention coverage
-        for (tier_index, _tier_config) in schema.tiers.iter().enumerate() {
-            let ring = &self.rings[handle.schema_index][tier_index];
-            let oldest = ring.oldest_timestamp();
-            let newest = ring.newest_timestamp();
-
-            let (fully_covered, _) = analyze_coverage(oldest, newest, start_ns, end_ns);
-
-            if fully_covered {
-                // This tier fully covers the range, use it (prefer highest resolution)
-                selected_tier = tier_index;
-                best_coverage = true;
-                break;
-            } else if oldest.is_some() && newest.is_some() {
-                // This tier has some data, consider it as fallback
-                selected_tier = tier_index;
-            }
-        }
-
-        // If no tier had full coverage and we haven't found any data at all,
-        // just use tier 0 (this handles empty store case)
-        if !best_coverage && schema.tiers.is_empty() {
+        if schema.tiers.is_empty() {
             return Err(QueryError::InvalidTier {
                 tier: 0,
                 max_tiers: 0,
             }
             .into());
         }
+
+        // Find the best tier based on retention coverage
+        let selected_tier = select_tier(
+            self.rings[handle.schema_index]
+                .iter()
+                .map(|ring| (ring.oldest_timestamp(), ring.newest_timestamp())),
+            start_ns,
+            end_ns,
+        );
 
         // Query the selected tier
         self.query(handle, selected_tier, start_ns, end_ns)
@@ -1125,6 +1180,70 @@ mod tests {
             }
             other => panic!("Expected SchemaMismatch error, got: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_open_existing_takes_schemas_from_the_store() {
+        let temp_dir = tempdir().unwrap();
+        let store_path = temp_dir.path().join("store");
+        let schemas = create_test_schemas();
+        let base = 1_640_000_000_000_000_000u64;
+
+        let handle = {
+            let mut store = Store::open(&store_path, schemas.clone()).unwrap();
+            let handle = store
+                .register("cpu.usage", &[("type".to_string(), "cpu".to_string())])
+                .unwrap();
+            store.record(handle, 85.5, base).unwrap();
+            handle
+        };
+
+        let store = Store::open_existing(&store_path).unwrap();
+        assert_eq!(store.schemas().len(), schemas.len());
+        for (opened, original) in store.schemas().iter().zip(&schemas) {
+            assert_eq!(opened.stable_hash(), original.stable_hash());
+        }
+        assert_eq!(store.handles(), vec![handle]);
+        let points: Vec<_> = store
+            .query(handle, 0, base, base + 1_000_000_000)
+            .unwrap()
+            .collect();
+        assert_eq!(points, vec![(base, 85.5)]);
+    }
+
+    #[test]
+    fn test_open_existing_does_not_create_a_store() {
+        let temp_dir = tempdir().unwrap();
+        let store_path = temp_dir.path().join("missing");
+
+        let result = Store::open_existing(&store_path);
+        assert!(matches!(
+            result.unwrap_err(),
+            crate::error::RondoError::Store(StoreError::DirectoryAccess { .. })
+        ));
+        assert!(!store_path.exists());
+    }
+
+    #[test]
+    fn test_open_existing_refuses_a_slab_of_another_schema() {
+        let temp_dir = tempdir().unwrap();
+        let schemas = create_test_schemas();
+        let mut other = schemas.clone();
+        other[0].max_series += 1;
+
+        // Two stores that differ in one schema; move a slab between them.
+        let a = temp_dir.path().join("a");
+        let b = temp_dir.path().join("b");
+        drop(Store::open(&a, schemas).unwrap());
+        drop(Store::open(&b, other).unwrap());
+        let slab = Path::new("schema_0").join("tier_0.slab");
+        fs::copy(b.join(&slab), a.join(&slab)).unwrap();
+
+        let result = Store::open_existing(&a);
+        assert!(matches!(
+            result.unwrap_err(),
+            crate::error::RondoError::Store(StoreError::CorruptedMetadata { .. })
+        ));
     }
 
     #[test]

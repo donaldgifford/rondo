@@ -20,10 +20,12 @@
 //! maximum performance.
 
 use std::fs::OpenOptions;
+use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-use memmap2::MmapMut;
+use memmap2::{Mmap, MmapMut};
 
 use crate::error::{Result, SlabIoError};
 
@@ -31,7 +33,17 @@ use crate::error::{Result, SlabIoError};
 const SLAB_MAGIC: [u8; 4] = *b"RNDO";
 
 /// Current slab format version.
-const SLAB_VERSION: u32 = 1;
+///
+/// Version 2 added `write_seq` to the header and pads the series directory so
+/// that the data region starts on an 8-byte boundary. Version 1 slabs are not
+/// supported: a store made before version 2 has to be created again.
+const SLAB_VERSION: u32 = 2;
+
+/// Alignment of the data region, and of every timestamp and value in it.
+const DATA_ALIGN: usize = 8;
+
+/// How often a reader tries a slot again before it gives up on it.
+const READ_RETRIES: u32 = 64;
 
 /// Size of the slab header in bytes.
 const HEADER_SIZE: usize = 64;
@@ -69,8 +81,12 @@ struct SlabHeader {
     write_cursor: u32,
     /// Number of currently registered series.
     series_count: u32,
+    /// Write sequence: odd while the writer is changing a slot, even otherwise.
+    /// A reader in another process loads it before and after reading a slot and
+    /// reads again if it was odd or changed.
+    write_seq: u64,
     /// Reserved space for future use (padding to 64 bytes).
-    _reserved: [u8; 16],
+    _reserved: [u8; 8],
 }
 
 impl SlabHeader {
@@ -85,7 +101,8 @@ impl SlabHeader {
             interval_ns,
             write_cursor: 0,
             series_count: 0,
-            _reserved: [0; 16],
+            write_seq: 0,
+            _reserved: [0; 8],
         }
     }
 
@@ -110,8 +127,9 @@ impl SlabHeader {
             return Err(SlabIoError::CorruptedSlab {
                 path: path.to_string(),
                 reason: format!(
-                    "unsupported version: expected {}, found {}",
-                    SLAB_VERSION, self.version
+                    "unsupported slab format version {} (this build reads version {}); \
+                     a store made by another version of rondo has to be created again",
+                    self.version, SLAB_VERSION
                 ),
             }
             .into());
@@ -145,7 +163,9 @@ impl SlabLayout {
         // Series directory: max_series * 4 bytes per entry
         let series_dir_size = max_series * SERIES_DIR_ENTRY_SIZE;
         let series_dir_offset = HEADER_SIZE;
-        let data_region_offset = series_dir_offset + series_dir_size;
+        // Padded, so that every timestamp and value is 8-byte aligned whatever
+        // max_series is. Atomic access to the data depends on it.
+        let data_region_offset = (series_dir_offset + series_dir_size).next_multiple_of(DATA_ALIGN);
 
         // Data region: timestamp column + value columns
         let timestamp_column_size = slot_count * TIMESTAMP_SIZE;
@@ -172,6 +192,334 @@ impl SlabLayout {
     }
 }
 
+/// Checks that a mapping holds a slab: a valid header, and exactly the size
+/// its header implies. Returns the layout.
+fn check_mapping(bytes: &[u8], path: &str) -> Result<SlabLayout> {
+    if bytes.len() < HEADER_SIZE {
+        return Err(SlabIoError::CorruptedSlab {
+            path: path.to_string(),
+            reason: format!(
+                "file too small: {} bytes, expected at least {}",
+                bytes.len(),
+                HEADER_SIZE
+            ),
+        }
+        .into());
+    }
+
+    // SAFETY: The mapping is at least HEADER_SIZE bytes, and a mapping starts on
+    // a page boundary, which is aligned for SlabHeader.
+    let header = unsafe { ptr::read(bytes.as_ptr() as *const SlabHeader) };
+    header.validate(path)?;
+
+    let layout = SlabLayout::new(header.slot_count, header.max_series);
+    if bytes.len() != layout.file_size {
+        return Err(SlabIoError::CorruptedSlab {
+            path: path.to_string(),
+            reason: format!(
+                "file size mismatch: {} bytes, expected {}",
+                bytes.len(),
+                layout.file_size
+            ),
+        }
+        .into());
+    }
+
+    Ok(layout)
+}
+
+/// The timestamp or value at `offset` in a mapping, as an atomic.
+///
+/// Timestamps and values are only ever touched through this. A writer in one
+/// process and readers in others access the same bytes at the same time;
+/// atomic access is what makes that defined. A relaxed load or store is the
+/// same instruction as a plain one.
+///
+/// # Safety
+///
+/// `base` must be the start of a live slab mapping and `offset` the offset of
+/// an entry of the timestamp column or of a value column inside it. To store
+/// through the result, the mapping must be writable.
+#[inline]
+unsafe fn data_cell<'a>(base: *const u8, offset: usize) -> &'a AtomicU64 {
+    debug_assert!(offset.is_multiple_of(DATA_ALIGN));
+    // SAFETY: The caller guarantees the entry is inside the mapping. It is
+    // 8-byte aligned: the mapping starts on a page boundary, the data region
+    // on a multiple of 8 (SlabLayout::new), and entries are 8 bytes.
+    unsafe { AtomicU64::from_ptr(base.add(offset).cast_mut().cast()) }
+}
+
+/// A slot as a reader found it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SlotRead {
+    /// The slot's timestamp and one series' value, read consistently.
+    Value(u64, f64),
+    /// The writer kept changing slots for as long as the reader tried. The
+    /// point is reported as missing instead of being guessed at.
+    Contended,
+}
+
+/// A read-only view of a slab's bytes, borrowed from whatever maps them.
+///
+/// Everything that reads a slab goes through this, whether the mapping is the
+/// writer's own ([`Slab::view`]) or a read-only one in another process
+/// ([`SlabView::view`]). Every load is atomic and no reference to the data is
+/// handed out, because it may change while another process writes.
+#[derive(Debug, Clone, Copy)]
+pub struct SlabRef<'a> {
+    base: *const u8,
+    layout: SlabLayout,
+    _mapping: PhantomData<&'a [u8]>,
+}
+
+impl SlabRef<'_> {
+    /// The header field at `offset`, as an atomic.
+    #[inline]
+    fn header_u32(&self, offset: usize) -> u32 {
+        // SAFETY: `offset` is a u32 field's offset inside the header, which
+        // check_mapping found in bounds. The mapping is page aligned and the
+        // field 4-byte aligned. Concurrent stores by a writer are atomic or
+        // plain aligned stores of the same width.
+        unsafe { AtomicU32::from_ptr(self.base.add(offset).cast_mut().cast()) }
+            .load(Ordering::Relaxed)
+    }
+
+    /// The header field at `offset`, as an atomic.
+    #[inline]
+    fn header_u64(&self, offset: usize) -> u64 {
+        // SAFETY: As in header_u32, for an 8-byte aligned u64 field.
+        unsafe { AtomicU64::from_ptr(self.base.add(offset).cast_mut().cast()) }
+            .load(Ordering::Relaxed)
+    }
+
+    /// Returns the slab format version.
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.header_u32(std::mem::offset_of!(SlabHeader, version))
+    }
+
+    /// Returns the schema hash from the header.
+    #[must_use]
+    pub fn schema_hash(&self) -> u64 {
+        self.header_u64(std::mem::offset_of!(SlabHeader, schema_hash))
+    }
+
+    /// Returns the number of time slots in the ring buffer.
+    #[must_use]
+    pub fn slot_count(&self) -> u32 {
+        self.header_u32(std::mem::offset_of!(SlabHeader, slot_count))
+    }
+
+    /// Returns the maximum number of series columns.
+    #[must_use]
+    pub fn max_series(&self) -> u32 {
+        self.header_u32(std::mem::offset_of!(SlabHeader, max_series))
+    }
+
+    /// Returns the sample interval in nanoseconds.
+    #[must_use]
+    pub fn interval_ns(&self) -> u64 {
+        self.header_u64(std::mem::offset_of!(SlabHeader, interval_ns))
+    }
+
+    /// Returns the write cursor: the slot of the newest write.
+    #[must_use]
+    pub fn write_cursor(&self) -> u32 {
+        self.header_u32(std::mem::offset_of!(SlabHeader, write_cursor))
+    }
+
+    /// Returns the number of registered series.
+    #[must_use]
+    pub fn series_count(&self) -> u32 {
+        self.header_u32(std::mem::offset_of!(SlabHeader, series_count))
+    }
+
+    /// The write sequence, as an atomic.
+    #[inline]
+    fn write_seq(&self) -> &AtomicU64 {
+        // SAFETY: As in header_u64. The reference lives as long as the mapping.
+        unsafe {
+            AtomicU64::from_ptr(
+                self.base
+                    .add(std::mem::offset_of!(SlabHeader, write_seq))
+                    .cast_mut()
+                    .cast(),
+            )
+        }
+    }
+
+    /// Reads a slot's timestamp. `slot_index` must be below `slot_count`.
+    #[inline]
+    #[must_use]
+    pub fn read_timestamp(&self, slot_index: u32) -> u64 {
+        let offset = self.layout.timestamp_column_offset + (slot_index as usize * TIMESTAMP_SIZE);
+        // SAFETY: The offset is an entry of the timestamp column for an
+        // in-bounds slot.
+        unsafe { data_cell(self.base, offset) }.load(Ordering::Relaxed)
+    }
+
+    /// Reads one series' value in a slot. Both indices must be in bounds.
+    #[inline]
+    #[must_use]
+    pub fn read_value(&self, slot_index: u32, series_column: u32) -> f64 {
+        let offset =
+            self.layout.value_column_offset(series_column) + (slot_index as usize * VALUE_SIZE);
+        // SAFETY: The offset is an entry of a value column for in-bounds
+        // indices.
+        f64::from_bits(unsafe { data_cell(self.base, offset) }.load(Ordering::Relaxed))
+    }
+
+    /// Reads a slot's timestamp and one series' value so that the two belong
+    /// to the same write, when another process may be writing.
+    ///
+    /// The write sequence is loaded before and after. If it was odd or
+    /// changed, the read is tried again, up to a limit. Two ways out of the
+    /// limit: a sequence that stays odd and never moves means the writer is
+    /// stopped inside a write (or died there), so the slot is returned as it
+    /// is, since waiting cannot improve it; a sequence that keeps moving
+    /// returns [`SlotRead::Contended`].
+    #[must_use]
+    pub fn read_slot(&self, slot_index: u32, series_column: u32) -> SlotRead {
+        let seq = self.write_seq();
+        let mut stalled_at = None;
+        let mut last = (0, f64::NAN);
+        for attempt in 0..READ_RETRIES {
+            let before = seq.load(Ordering::Acquire);
+            last = (
+                self.read_timestamp(slot_index),
+                self.read_value(slot_index, series_column),
+            );
+            fence(Ordering::Acquire);
+            let after = seq.load(Ordering::Relaxed);
+
+            if before == after && before & 1 == 0 {
+                return SlotRead::Value(last.0, last.1);
+            }
+            if before == after && (attempt == 0 || stalled_at == Some(before)) {
+                stalled_at = Some(before);
+            } else {
+                stalled_at = None;
+            }
+            std::hint::spin_loop();
+        }
+
+        if stalled_at.is_some() {
+            SlotRead::Value(last.0, last.1)
+        } else {
+            SlotRead::Contended
+        }
+    }
+
+    /// Whether nothing has been written yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.read_timestamp(self.write_cursor()) == 0
+    }
+
+    /// Whether the ring has gone round at least once: the slot after the
+    /// newest one holds data.
+    #[must_use]
+    pub fn has_wrapped(&self) -> bool {
+        let slot_count = self.slot_count();
+        if slot_count < 2 {
+            return false;
+        }
+        let next = (self.write_cursor() + 1) % slot_count;
+        self.read_timestamp(next) != 0
+    }
+
+    /// The timestamp of the newest write, if there is one.
+    #[must_use]
+    pub fn newest_timestamp(&self) -> Option<u64> {
+        let timestamp = self.read_timestamp(self.write_cursor());
+        (timestamp != 0).then_some(timestamp)
+    }
+
+    /// The timestamp of the oldest slot that holds data, if there is one.
+    ///
+    /// Scans forward from the slot after the newest. That finds the oldest
+    /// whether or not the ring has wrapped, so nothing has to be remembered
+    /// from an earlier look at the slab.
+    #[must_use]
+    pub fn oldest_timestamp(&self) -> Option<u64> {
+        let cursor = self.write_cursor();
+        let slot_count = self.slot_count();
+        (1..=slot_count)
+            .map(|offset| self.read_timestamp((cursor + offset) % slot_count))
+            .find(|&timestamp| timestamp != 0)
+    }
+}
+
+/// A slab mapped read-only, for a process that does not own the store.
+///
+/// The files are opened without write access, so a reader needs only read
+/// permission and cannot damage the store. The mapping is shared: what the
+/// writer stores shows up here without the reader doing anything.
+#[derive(Debug)]
+pub struct SlabView {
+    mmap: Mmap,
+    layout: SlabLayout,
+    path: String,
+}
+
+impl SlabView {
+    /// Opens an existing slab file read-only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened for reading, is not a
+    /// slab, or has a size its header does not imply.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref();
+        let path_str = path.to_string_lossy().to_string();
+
+        let file =
+            OpenOptions::new()
+                .read(true)
+                .open(path)
+                .map_err(|e| SlabIoError::ReadFailed {
+                    path: path_str.clone(),
+                    offset: 0,
+                    source: e,
+                })?;
+
+        // SAFETY: The file is open for reading. Another process may change it
+        // while it is mapped; every load goes through SlabRef, which loads
+        // atomically and never holds a reference to the data.
+        let mmap = unsafe {
+            Mmap::map(&file).map_err(|e| SlabIoError::ReadFailed {
+                path: path_str.clone(),
+                offset: 0,
+                source: e,
+            })?
+        };
+
+        let layout = check_mapping(&mmap, &path_str)?;
+
+        Ok(Self {
+            mmap,
+            layout,
+            path: path_str,
+        })
+    }
+
+    /// Returns a view for reading the slab.
+    #[must_use]
+    pub fn view(&self) -> SlabRef<'_> {
+        SlabRef {
+            base: self.mmap.as_ptr(),
+            layout: self.layout,
+            _mapping: PhantomData,
+        }
+    }
+
+    /// Returns the path to the slab file.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 /// Memory-mapped slab file for storing time-series data.
 ///
 /// A slab contains a ring buffer of time-series samples arranged in columnar
@@ -191,6 +539,9 @@ pub struct Slab {
     layout: SlabLayout,
     /// Path to the slab file (for error reporting).
     path: String,
+    /// The write sequence, as last stored to the header. Kept here so that a
+    /// write stores it without loading it first.
+    write_seq: u64,
 }
 
 // SAFETY: Slab is designed for single-writer access patterns with proper
@@ -306,6 +657,7 @@ impl Slab {
             mmap,
             layout,
             path: path_str,
+            write_seq: 0,
         };
 
         Ok(slab)
@@ -360,46 +712,76 @@ impl Slab {
             })?
         };
 
-        // Validate file size
-        if mmap.len() < HEADER_SIZE {
-            return Err(SlabIoError::CorruptedSlab {
-                path: path_str,
-                reason: format!(
-                    "file too small: {} bytes, expected at least {}",
-                    mmap.len(),
-                    HEADER_SIZE
-                ),
-            }
-            .into());
-        }
+        let layout = check_mapping(&mmap, &path_str)?;
 
-        // Read and validate header
-        // SAFETY: We verified the file is at least HEADER_SIZE bytes and the pointer
-        // is properly aligned for SlabHeader due to file start alignment.
-        let header = unsafe { ptr::read(mmap.as_ptr() as *const SlabHeader) };
-        header.validate(&path_str)?;
-
-        // Compute layout and validate file size
-        let layout = SlabLayout::new(header.slot_count, header.max_series);
-        if mmap.len() != layout.file_size {
-            return Err(SlabIoError::CorruptedSlab {
-                path: path_str,
-                reason: format!(
-                    "file size mismatch: {} bytes, expected {}",
-                    mmap.len(),
-                    layout.file_size
-                ),
-            }
-            .into());
-        }
-
-        let slab = Self {
+        let mut slab = Self {
             mmap,
             layout,
             path: path_str,
+            write_seq: 0,
         };
+        slab.adopt_for_writing();
 
         Ok(slab)
+    }
+
+    /// Takes over an existing slab as its writer.
+    ///
+    /// A sequence left odd means the last writer stopped inside a write. It
+    /// is made even, so that readers stop treating the slot as in progress.
+    fn adopt_for_writing(&mut self) {
+        self.write_seq = self.write_seq_atomic().load(Ordering::Relaxed);
+        if self.write_seq & 1 == 1 {
+            self.end_write();
+        }
+    }
+
+    /// The header's write sequence, as an atomic.
+    #[inline]
+    fn write_seq_atomic(&self) -> &AtomicU64 {
+        // SAFETY: The header is in bounds and the mapping page aligned, so the
+        // field is a valid, aligned u64 for as long as the mapping lives.
+        unsafe {
+            AtomicU64::from_ptr(
+                self.mmap
+                    .as_ptr()
+                    .add(std::mem::offset_of!(SlabHeader, write_seq))
+                    .cast_mut()
+                    .cast(),
+            )
+        }
+    }
+
+    /// Marks the start of a change to the slab that a reader in another
+    /// process must not see half of. Pair with [`Slab::end_write`].
+    ///
+    /// The sequence becomes odd. The fence keeps the stores that follow from
+    /// becoming visible before it on machines that reorder stores.
+    #[inline]
+    pub fn begin_write(&mut self) {
+        self.write_seq = self.write_seq.wrapping_add(1);
+        self.write_seq_atomic()
+            .store(self.write_seq, Ordering::Relaxed);
+        fence(Ordering::Release);
+    }
+
+    /// Marks the end of a change started with [`Slab::begin_write`]. The
+    /// sequence becomes even again, after everything stored since.
+    #[inline]
+    pub fn end_write(&mut self) {
+        self.write_seq = self.write_seq.wrapping_add(1);
+        self.write_seq_atomic()
+            .store(self.write_seq, Ordering::Release);
+    }
+
+    /// Returns a view for reading the slab.
+    #[must_use]
+    pub fn view(&self) -> SlabRef<'_> {
+        SlabRef {
+            base: self.mmap.as_ptr(),
+            layout: self.layout,
+            _mapping: PhantomData,
+        }
     }
 
     /// Initializes the data region with NaN values.
@@ -531,14 +913,9 @@ impl Slab {
     /// (< slot_count). This is not checked for performance on the hot path.
     pub fn write_timestamp(&mut self, slot_index: u32, timestamp: u64) {
         let offset = self.layout.timestamp_column_offset + (slot_index as usize * TIMESTAMP_SIZE);
-        // SAFETY: The offset is computed from validated layout parameters
-        // and the caller guarantees slot_index is in bounds.
-        let ptr = unsafe { self.mmap.as_mut_ptr().add(offset) as *mut u64 };
-        // SAFETY: The pointer is valid and points to a properly aligned u64
-        // within the memory-mapped region.
-        unsafe {
-            ptr::write(ptr, timestamp);
-        }
+        // SAFETY: The caller guarantees slot_index is in bounds, so the offset
+        // is an entry of the timestamp column. The mapping is writable.
+        unsafe { data_cell(self.mmap.as_mut_ptr(), offset) }.store(timestamp, Ordering::Relaxed);
     }
 
     /// Reads a timestamp from the specified slot.
@@ -555,13 +932,7 @@ impl Slab {
     ///
     /// The caller must ensure `slot_index` is within valid bounds.
     pub fn read_timestamp(&self, slot_index: u32) -> u64 {
-        let offset = self.layout.timestamp_column_offset + (slot_index as usize * TIMESTAMP_SIZE);
-        // SAFETY: The offset is computed from validated layout parameters
-        // and the caller guarantees slot_index is in bounds.
-        let ptr = unsafe { self.mmap.as_ptr().add(offset) as *const u64 };
-        // SAFETY: The pointer is valid and points to a properly aligned u64
-        // within the memory-mapped region.
-        unsafe { ptr::read(ptr) }
+        self.view().read_timestamp(slot_index)
     }
 
     /// Writes a value to the specified slot and series column.
@@ -577,16 +948,12 @@ impl Slab {
     /// The caller must ensure both `slot_index` and `series_column` are
     /// within valid bounds. This is not checked for performance on the hot path.
     pub fn write_value(&mut self, slot_index: u32, series_column: u32, value: f64) {
-        let column_offset = self.layout.value_column_offset(series_column);
-        let offset = column_offset + (slot_index as usize * VALUE_SIZE);
-        // SAFETY: Offset computation includes validated layout parameters
-        // and the caller guarantees both indices are in bounds.
-        let ptr = unsafe { self.mmap.as_mut_ptr().add(offset) as *mut f64 };
-        // SAFETY: The pointer is valid and points to a properly aligned f64
-        // within the memory-mapped region.
-        unsafe {
-            ptr::write(ptr, value);
-        }
+        let offset =
+            self.layout.value_column_offset(series_column) + (slot_index as usize * VALUE_SIZE);
+        // SAFETY: The caller guarantees both indices are in bounds, so the
+        // offset is an entry of a value column. The mapping is writable.
+        unsafe { data_cell(self.mmap.as_mut_ptr(), offset) }
+            .store(value.to_bits(), Ordering::Relaxed);
     }
 
     /// Reads a value from the specified slot and series column.
@@ -604,14 +971,23 @@ impl Slab {
     ///
     /// The caller must ensure both indices are within valid bounds.
     pub fn read_value(&self, slot_index: u32, series_column: u32) -> f64 {
-        let column_offset = self.layout.value_column_offset(series_column);
-        let offset = column_offset + (slot_index as usize * VALUE_SIZE);
-        // SAFETY: Offset computation includes validated layout parameters
-        // and the caller guarantees both indices are in bounds.
-        let ptr = unsafe { self.mmap.as_ptr().add(offset) as *const f64 };
-        // SAFETY: The pointer is valid and points to a properly aligned f64
-        // within the memory-mapped region.
-        unsafe { ptr::read(ptr) }
+        self.view().read_value(slot_index, series_column)
+    }
+
+    /// Resets the first `columns` value columns of a slot to NaN.
+    ///
+    /// A ring buffer calls this when a slot is reused for a new interval, so
+    /// that a series which is not written this time does not keep the value
+    /// it held one lap earlier.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `slot_index` is within valid bounds and
+    /// `columns` is at most `max_series`.
+    pub fn clear_slot(&mut self, slot_index: u32, columns: u32) {
+        for series_column in 0..columns {
+            self.write_value(slot_index, series_column, f64::NAN);
+        }
     }
 
     /// Gets the column offset for a series from the series directory.
@@ -891,6 +1267,114 @@ mod tests {
         let result = Slab::open(&slab_path);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("file too small"));
+    }
+
+    /// Overwrites a header field of a slab file that is not mapped.
+    fn patch_header(path: &Path, offset: usize, bytes: &[u8]) {
+        let mut data = std::fs::read(path).unwrap();
+        data[offset..offset + bytes.len()].copy_from_slice(bytes);
+        std::fs::write(path, data).unwrap();
+    }
+
+    const VERSION_OFFSET: usize = std::mem::offset_of!(SlabHeader, version);
+    const WRITE_SEQ_OFFSET: usize = std::mem::offset_of!(SlabHeader, write_seq);
+
+    #[test]
+    fn test_header_layout_is_stable() {
+        // These offsets are the file format.
+        assert_eq!(VERSION_OFFSET, 4);
+        assert_eq!(std::mem::offset_of!(SlabHeader, write_cursor), 32);
+        assert_eq!(std::mem::offset_of!(SlabHeader, series_count), 36);
+        assert_eq!(WRITE_SEQ_OFFSET, 40);
+        assert!(std::mem::size_of::<SlabHeader>() <= HEADER_SIZE);
+    }
+
+    #[test]
+    fn test_write_seq_is_odd_only_inside_a_write() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("seq.slab");
+        let mut slab = Slab::create(&path, 1, 10, 4, 1_000_000_000).unwrap();
+        let view = SlabView::open(&path).unwrap();
+        let seq = |view: &SlabView| view.view().write_seq().load(Ordering::Relaxed);
+
+        assert_eq!(seq(&view), 0);
+        slab.begin_write();
+        assert_eq!(seq(&view), 1);
+        slab.write_timestamp(3, 42);
+        slab.write_value(3, 0, 1.5);
+        slab.end_write();
+        assert_eq!(seq(&view), 2);
+
+        assert_eq!(view.view().read_slot(3, 0), SlotRead::Value(42, 1.5));
+    }
+
+    #[test]
+    fn test_reader_returns_a_slot_whose_writer_stopped_mid_write() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("stalled.slab");
+        let mut slab = Slab::create(&path, 1, 10, 4, 1_000_000_000).unwrap();
+        slab.write_timestamp(3, 42);
+        slab.write_value(3, 0, 1.5);
+        // The writer stops here, inside a write, and never comes back.
+        slab.begin_write();
+
+        let view = SlabView::open(&path).unwrap();
+        assert_eq!(view.view().read_slot(3, 0), SlotRead::Value(42, 1.5));
+
+        // The next writer to open the slab closes the write.
+        drop(slab);
+        let slab = Slab::open(&path).unwrap();
+        assert_eq!(slab.view().write_seq().load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_other_versions_are_refused() {
+        for version in [1, SLAB_VERSION + 1] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let path = temp_dir.path().join("other.slab");
+            drop(Slab::create(&path, 1, 10, 4, 1_000_000_000).unwrap());
+            patch_header(&path, VERSION_OFFSET, &version.to_ne_bytes());
+
+            let error = Slab::open(&path).unwrap_err().to_string();
+            assert!(error.contains("created again"), "{error}");
+            assert!(SlabView::open(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn test_data_is_aligned_for_any_series_limit() {
+        for max_series in 1..=9 {
+            let layout = SlabLayout::new(10, max_series);
+            assert!(layout.timestamp_column_offset >= HEADER_SIZE + max_series as usize * 4);
+            assert_eq!(layout.timestamp_column_offset % DATA_ALIGN, 0);
+            assert_eq!(layout.value_columns_offset % DATA_ALIGN, 0);
+            for column in 0..max_series {
+                assert_eq!(layout.value_column_offset(column) % DATA_ALIGN, 0);
+            }
+        }
+        // An odd limit leaves 4 bytes of padding after the directory.
+        assert_eq!(SlabLayout::new(10, 3).timestamp_column_offset, 80);
+        assert_eq!(SlabLayout::new(10, 4).timestamp_column_offset, 80);
+    }
+
+    #[test]
+    fn test_odd_series_limit_round_trips() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("odd.slab");
+        let mut slab = Slab::create(&path, 1, 10, 3, 1_000_000_000).unwrap();
+        slab.write_timestamp(9, u64::MAX - 1);
+        slab.write_value(9, 2, -0.25);
+        slab.set_series_column(2, 2);
+
+        let view = SlabView::open(&path).unwrap();
+        assert_eq!(
+            view.view().read_slot(9, 2),
+            SlotRead::Value(u64::MAX - 1, -0.25)
+        );
+        assert_eq!(slab.read_timestamp(9), u64::MAX - 1);
+        // The padding does not overlap the last directory entry.
+        assert_eq!(slab.get_series_column(2).unwrap(), 2);
+        assert_eq!(slab.read_timestamp(0), 0);
     }
 
     #[test]

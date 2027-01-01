@@ -187,8 +187,7 @@ fn cmd_info(store_path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Try to open the store to show series info
-    let schemas = reconstruct_schemas(&meta);
-    if let Ok(store) = rondo::Store::open(store_path, schemas) {
+    if let Ok(store) = rondo::StoreReader::open(store_path) {
         let handles = store.handles();
         if !handles.is_empty() {
             println!();
@@ -227,11 +226,7 @@ fn cmd_query(
         return Err(format!("No store found at '{}'", store_path.display()).into());
     }
 
-    let meta_data = std::fs::read_to_string(&meta_path)?;
-    let meta: serde_json::Value = serde_json::from_str(&meta_data)?;
-    let schemas = reconstruct_schemas(&meta);
-
-    let store = rondo::Store::open(store_path, schemas)?;
+    let store = rondo::StoreReader::open(store_path)?;
 
     // Parse series selector: "name" or "name{key=value,...}"
     let (metric_name, label_filter) = parse_series_selector(series_name);
@@ -482,20 +477,4 @@ fn matches_labels(series_labels: &[(String, String)], filter: &[(&str, &str)]) -
             .iter()
             .any(|(sk, sv)| sk.as_str() == *fk && sv.as_str() == *fv)
     })
-}
-
-/// Reconstructs `SchemaConfig` values from stored metadata JSON.
-///
-/// The store uses `#[serde(flatten)]` on `SchemaConfig`, so schema fields
-/// (name, tiers, etc.) are at the top level of each schema entry, not nested
-/// under a `"config"` key. The extra `"hash"` field is ignored by serde.
-fn reconstruct_schemas(meta: &serde_json::Value) -> Vec<rondo::SchemaConfig> {
-    let Some(schemas) = meta.get("schemas").and_then(|s| s.as_array()) else {
-        return Vec::new();
-    };
-
-    schemas
-        .iter()
-        .filter_map(|schema| serde_json::from_value::<rondo::SchemaConfig>(schema.clone()).ok())
-        .collect()
 }

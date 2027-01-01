@@ -27,16 +27,43 @@ Each `.slab` file is a fixed-size, memory-mapped file containing a ring buffer o
 | Offset | Size | Type    | Field         | Description                          |
 |--------|------|---------|---------------|--------------------------------------|
 | 0      | 4    | `[u8;4]`| magic         | `b"RNDO"` — file type identifier    |
-| 4      | 4    | `u32`   | version       | Format version (currently `1`)       |
+| 4      | 4    | `u32`   | version       | Format version (currently `2`)       |
 | 8      | 8    | `u64`   | schema_hash   | Stable hash of the schema config     |
 | 16     | 4    | `u32`   | slot_count    | Number of time slots in ring buffer  |
 | 20     | 4    | `u32`   | max_series    | Maximum number of series columns     |
 | 24     | 8    | `u64`   | interval_ns   | Sample interval in nanoseconds       |
 | 32     | 4    | `u32`   | write_cursor  | Current write position (slot index)  |
 | 36     | 4    | `u32`   | series_count  | Number of registered series          |
-| 40     | 24   | `[u8]`  | _reserved     | Zero-filled, reserved for future use |
+| 40     | 8    | `u64`   | write_seq     | Write sequence (version 2; see below) |
+| 48     | 16   | `[u8]`  | _reserved     | Zero-filled, reserved for future use |
 
 All multi-byte fields are stored in **native endianness** (the file is not portable across architectures, by design — it's ephemeral per-host storage).
+
+### Format versions
+
+| Version | Change |
+|---------|--------|
+| 1       | Original format. Not supported. |
+| 2       | `write_seq` at offset 40. The series directory is padded so that the data region starts on an 8-byte boundary. |
+
+Only version 2 is opened. Any other version is refused, by the writer and by a reader, with an error that says so. There is no upgrade from version 1: a store made before version 2 has to be deleted and created again. No release of rondo wrote version 1.
+
+### Write sequence
+
+`write_seq` lets a reader in another process tell that a slot is being changed. The writer adds 1 before it changes a slot (the value is then odd) and 1 again when the change is complete (even). A change is everything one write does: clearing a reused slot, the timestamp, every value of a batch, and the write cursor.
+
+A reader loads `write_seq`, reads the slot, and loads `write_seq` again. If the first value was odd or the two differ, the read overlapped a write and is tried again, up to 64 times. After that:
+
+- If `write_seq` stayed at one odd value the whole time, the writer is stopped inside a write or ended there. The reader takes the slot as it is, since waiting cannot improve it. The next writer to open the slab makes the value even.
+- Otherwise the writer kept writing throughout, and the reader leaves that point out of its result and counts it (`QueryResult::contended`).
+
+The writer's own process does not use `write_seq` to read: there a `&mut` borrow already keeps readers out.
+
+### Alignment
+
+Every timestamp and value is at an offset that is a multiple of 8, and the file is mapped at a page boundary, so each is 8-byte aligned in memory. The series directory is `max_series * 4` bytes, which is a multiple of 8 only when `max_series` is even; when it is odd, 4 bytes of zero padding follow the directory.
+
+This is relied on. Timestamps and values are read and written as atomic 64-bit integers, by the writer and by readers in other processes at the same time. That needs aligned addresses, and it keeps a value from lying across two cache lines, where another process could see it half-stored. See [INV-0002](investigation/0002-undefined-behaviour-in-how-slab-data-is-accessed.md).
 
 ### Series Directory
 
@@ -52,7 +79,7 @@ Each entry maps a series ID to its column index in the data region. Currently th
 
 ### Data Region
 
-After the series directory, starting at offset `64 + max_series * 4`:
+After the series directory, starting at offset `64 + max_series * 4` rounded up to a multiple of 8:
 
 The data region uses **columnar layout**. All timestamps are stored contiguously, followed by all values for series 0, then all values for series 1, etc.
 
@@ -81,6 +108,7 @@ Each slot occupies:
 ```text
 file_size = 64                            # header
           + max_series * 4                 # series directory
+          + (4 if max_series is odd)       # padding to an 8-byte boundary
           + slot_count * 8                 # timestamp column
           + slot_count * max_series * 8    # value columns
 ```
