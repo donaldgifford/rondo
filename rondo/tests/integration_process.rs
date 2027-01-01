@@ -140,6 +140,26 @@ fn child() {
 // The parent's side.
 // ---------------------------------------------------------------------------
 
+/// Held by each test here for as long as it runs, so that they run one at a
+/// time even when the harness runs tests as threads of one process.
+///
+/// The lock on a store belongs to the open file, not to the descriptor. A
+/// child process starts as a copy of its parent, with a copy of every
+/// descriptor, and keeps them until it executes its own program. So while
+/// one thread is starting a child, that child briefly holds the lock of a
+/// store another thread has open, and goes on holding it after that thread
+/// has dropped its `Store`. A process started just then is refused. Seen
+/// on the ARM64 runner; a store's writer does not start processes while
+/// another thread of it hands the store over, but four tests in one process
+/// do.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Process {
     child: std::process::Child,
     output: BufReader<std::process::ChildStdout>,
@@ -276,6 +296,7 @@ fn killed_in_slot_seven(store: &Path) {
 
 #[test]
 fn a_paused_writer_is_contention_and_then_a_whole_row() {
+    let _alone = alone();
     let dir = tempdir().unwrap();
     let store = dir.path().join("store");
     let [first, second] = three_rows(&store);
@@ -326,6 +347,7 @@ fn a_paused_writer_is_contention_and_then_a_whole_row() {
 
 #[test]
 fn a_killed_writer_costs_its_own_row_and_nothing_else() {
+    let _alone = alone();
     let dir = tempdir().unwrap();
     let store = dir.path().join("store");
     let [first, second] = three_rows(&store);
@@ -371,6 +393,7 @@ fn a_killed_writer_costs_its_own_row_and_nothing_else() {
 
 #[test]
 fn a_recovery_that_is_killed_is_finished_by_the_next_writer() {
+    let _alone = alone();
     let mut stopped_at = Vec::new();
 
     // Kill the recovery before its first store, before its second, and so
@@ -415,6 +438,7 @@ fn a_recovery_that_is_killed_is_finished_by_the_next_writer() {
 
 #[test]
 fn one_of_several_processes_creates_the_store() {
+    let _alone = alone();
     for round in 0..5 {
         let dir = tempdir().unwrap();
         let store = dir.path().join("store");

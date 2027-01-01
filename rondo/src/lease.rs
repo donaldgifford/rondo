@@ -39,6 +39,16 @@ pub const LOCK_FILE: &str = ".rondo.lock";
 ///
 /// Shared as an `Arc`: the store and each of its writable slabs hold a clone,
 /// and the lock is released when the last of them is dropped.
+///
+/// # Forked processes
+///
+/// The lock belongs to the open file, which a forked child shares with its
+/// parent. The file is opened close-on-exec, so a program this process
+/// starts does not keep the lock. A child that forks and does not exec
+/// does, for as long as it lives. And while another thread of this process
+/// is between `fork` and `exec` of a child, dropping the last clone does
+/// not release the lock until that child execs: a process that tries to
+/// become the writer in that moment is refused.
 #[derive(Debug)]
 pub struct WriterLease {
     /// The locked file. Held open for the life of the lease; closing it is

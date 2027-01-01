@@ -72,6 +72,8 @@ A store has at most one writer at a time, in any process. The writer holds an ex
 - Readers (`StoreReader`) do not take the lock and are never refused.
 - `Slab::create` and `Slab::open` take the lease as an argument and refuse a path it does not cover, so the slab API cannot be used to write around it.
 
+The lock belongs to the open file, and a process made with `fork` shares its parent's open files. Rondo opens the lock file close-on-exec, so a program the writer starts does not keep the lock. Two things follow from `fork` all the same. A child that is forked and does not exec holds the lock for as long as it lives, even after the writer is gone. And in a writer with several threads, a child that another thread is in the middle of starting holds it for the moment between `fork` and `exec`: a writer that closes its store in that moment has not yet released it, and a process that opens the store right then is refused once.
+
 The lock is advisory: it stops a second rondo writer, not another program that writes to the files. It is as reliable as `flock` is on the filesystem. Local filesystems are what rondo is for.
 
 `Store::open` on an empty or half-made directory creates the store, and writes `meta.json` last, by rename. A directory without `meta.json` is not a store, so a creation that is interrupted is started again by the next `Store::open`. `Store::open_existing` creates nothing.
