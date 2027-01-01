@@ -81,6 +81,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 - *(store)* Add end-to-end integration tests for store lifecycle
 - *(slab)* Prove the reader and writer contract with processes and Miri (12E)
+- *(store)* Do not take a reused inode number for the same file
 
 ### Miscellaneous Tasks
 
