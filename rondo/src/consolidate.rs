@@ -569,6 +569,9 @@ mod tests {
 
         for (tier_index, tier) in schema.tiers.iter().enumerate() {
             let slab_path = temp_dir.path().join(format!("tier_{}.slab", tier_index));
+            // A test that "restarts" wants fresh slabs. Slab::create never
+            // overwrites a file, so remove the old one first.
+            let _ = std::fs::remove_file(&slab_path);
             #[allow(clippy::cast_possible_truncation)] // Test values are small
             let slot_count = (tier.retention.as_nanos() / tier.interval.as_nanos()) as u32;
             #[allow(clippy::cast_possible_truncation)]
