@@ -1503,14 +1503,28 @@ mod tests {
         let schemas = create_test_schemas();
 
         // What a writer killed during creation leaves: everything but
-        // meta.json, which is written last.
-        drop(Store::open(&store_path, schemas.clone()).unwrap());
+        // meta.json, which is written last. The leftover slab is given a
+        // point, to tell it from the one that replaces it.
+        let at = 1_640_000_000_000_000_000;
+        {
+            let mut first = Store::open(&store_path, schemas.clone()).unwrap();
+            let handle = first
+                .register("cpu.usage", &[("type".to_string(), "cpu".to_string())])
+                .unwrap();
+            first.record(handle, 1.0, at).unwrap();
+        }
         fs::remove_file(store_path.join(METADATA_FILE)).unwrap();
         let leftover = store_path.join("schema_0").join("tier_0.slab");
-        let old_inode = {
+
+        // Something still has the leftover mapped. That also keeps its
+        // inode in use, so the new file cannot be given the same number.
+        let mapped = crate::slab::SlabView::open(&leftover).unwrap();
+        assert_eq!(mapped.view().newest_timestamp(), Some(at));
+        let inode = |path: &Path| {
             use std::os::unix::fs::MetadataExt;
-            fs::metadata(&leftover).unwrap().ino()
+            fs::metadata(path).unwrap().ino()
         };
+        let old_inode = inode(&leftover);
 
         // Not a store yet, for a reader or for open_existing.
         assert!(crate::reader::StoreReader::open(&store_path).is_err());
@@ -1518,11 +1532,18 @@ mod tests {
 
         let mut store = Store::open(&store_path, schemas).unwrap();
         assert!(store_path.join(METADATA_FILE).exists());
-        let new_inode = {
-            use std::os::unix::fs::MetadataExt;
-            fs::metadata(&leftover).unwrap().ino()
-        };
-        assert_ne!(old_inode, new_inode, "replaced, not truncated in place");
+
+        // The slab was replaced by a new file, not emptied in place: the
+        // old mapping still reads what it read, and the new file is empty.
+        assert_ne!(
+            old_inode,
+            inode(&leftover),
+            "replaced, not truncated in place"
+        );
+        assert_eq!(mapped.view().newest_timestamp(), Some(at));
+        let replaced = crate::slab::SlabView::open(&leftover).unwrap();
+        assert_eq!(replaced.view().newest_timestamp(), None);
+        assert_eq!(store.handles().len(), 0);
 
         let handle = store
             .register("cpu.usage", &[("type".to_string(), "cpu".to_string())])
