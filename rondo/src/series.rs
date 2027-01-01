@@ -392,30 +392,69 @@ impl SeriesRegistry {
         self.series_map.values().map(|info| info.handle()).collect()
     }
 
-    /// Updates the slab series directory with current registrations.
-    ///
-    /// This method synchronizes the registry state with the slab's series
-    /// directory, ensuring that handles can be used for direct writes.
-    ///
-    /// # Arguments
-    ///
-    /// * `slabs` - Mutable references to slabs for each schema
+    /// Returns the column of every series of a schema, indexed by series
+    /// ID: what [`Slab::set_series_directory`] takes.
     ///
     /// # Errors
     ///
-    /// Returns an error if slab updates fail.
-    pub fn sync_to_slabs(&self, slabs: &mut [&mut Slab]) -> Result<()> {
-        for (schema_index, slab) in slabs.iter_mut().enumerate() {
-            // Update series count in slab header
-            let count = self.series_count(schema_index);
-            slab.set_series_count(count);
-
-            // Update series directory entries
-            for info in self.series_map.values() {
-                if info.schema_index == schema_index {
-                    slab.set_series_column(info.series_id, info.column);
+    /// Returns [`StoreError::CorruptedMetadata`](crate::error::StoreError) if
+    /// the registry does not hold exactly series `0..count` for the schema.
+    /// A registry that was built by [`SeriesRegistry::register`] or checked
+    /// by [`SeriesRegistry::load`] always does.
+    pub fn schema_columns(&self, schema_index: usize) -> Result<Vec<u32>> {
+        let count = self.series_count(schema_index) as usize;
+        let mut columns = vec![u32::MAX; count];
+        let mut found = 0usize;
+        for info in self.series_map.values() {
+            if info.schema_index != schema_index {
+                continue;
+            }
+            match columns.get_mut(info.series_id as usize) {
+                Some(column) if *column == u32::MAX => {
+                    *column = info.column;
+                    found += 1;
+                }
+                _ => {
+                    return Err(crate::error::StoreError::CorruptedMetadata {
+                        reason: format!(
+                            "series index: schema {schema_index} has {count} series, but one                              of them has ID {}",
+                            info.series_id
+                        ),
+                    }
+                    .into());
                 }
             }
+        }
+        if found != count {
+            return Err(crate::error::StoreError::CorruptedMetadata {
+                reason: format!(
+                    "series index: schema {schema_index} counts {count} series but lists {found}"
+                ),
+            }
+            .into());
+        }
+        Ok(columns)
+    }
+
+    /// Writes one schema's series to the slabs of that schema's tiers.
+    ///
+    /// Every tier of a schema has the same columns, so each slab gets the
+    /// same directory and the same series count.
+    ///
+    /// # Arguments
+    ///
+    /// * `schema_index` - The schema whose series to write
+    /// * `slabs` - The slabs of that schema, one per tier
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the registry is inconsistent for the schema, or
+    /// if a slab has no room for its series. A slab that is refused is left
+    /// unchanged.
+    pub fn sync_to_slabs(&self, schema_index: usize, slabs: &mut [&mut Slab]) -> Result<()> {
+        let columns = self.schema_columns(schema_index)?;
+        for slab in slabs.iter_mut() {
+            slab.set_series_directory(&columns)?;
         }
         Ok(())
     }
@@ -501,21 +540,114 @@ impl SeriesRegistry {
         }
 
         // Reconstruct series map
+        let series_listed = index.series.len();
         let mut series_map = HashMap::new();
         for info in index.series {
             let key = SeriesKey::new(info.name.clone(), &info.labels);
             series_map.insert(key, info);
         }
 
-        Ok(Self {
+        let registry = Self {
             schemas,
             series_map,
             next_series_id: index.next_series_id,
             next_column: index.next_column,
-        })
+        };
+        registry.validate(series_listed)?;
+        Ok(registry)
     }
 
     /// Validates a series name.
+    /// Checks a registry that was read from disk, before anything is taken
+    /// from it: handles built from it index straight into slabs.
+    ///
+    /// For every schema the series must be exactly IDs `0..n`, each with its
+    /// ID as its column, `n` no more than the schema allows, and both
+    /// counters equal to `n`.
+    fn validate(&self, series_listed: usize) -> Result<()> {
+        let corrupted = |reason: String| crate::error::StoreError::CorruptedMetadata {
+            reason: format!("series index: {reason}"),
+        };
+
+        if self.series_map.len() != series_listed {
+            return Err(corrupted(format!(
+                "{} series listed, {} distinct by name and labels",
+                series_listed,
+                self.series_map.len()
+            ))
+            .into());
+        }
+        if self.next_column.len() != self.schemas.len() {
+            return Err(corrupted(format!(
+                "{} schemas configured, {} column counters",
+                self.schemas.len(),
+                self.next_column.len()
+            ))
+            .into());
+        }
+        if let Some(info) = self
+            .series_map
+            .values()
+            .find(|info| info.schema_index >= self.schemas.len())
+        {
+            return Err(corrupted(format!(
+                "series '{}' names schema {}, but there are {}",
+                info.name,
+                info.schema_index,
+                self.schemas.len()
+            ))
+            .into());
+        }
+
+        for (schema_index, schema) in self.schemas.iter().enumerate() {
+            let count = self.next_series_id[schema_index];
+            if count > schema.max_series {
+                return Err(corrupted(format!(
+                    "schema {schema_index} has {count} series, but allows {}",
+                    schema.max_series
+                ))
+                .into());
+            }
+            if self.next_column[schema_index] != count {
+                return Err(corrupted(format!(
+                    "schema {schema_index} counts {count} series and {} columns",
+                    self.next_column[schema_index]
+                ))
+                .into());
+            }
+
+            // IDs are exactly 0..count. This version hands out columns in
+            // step with IDs and accepts nothing else: `contains` relies on it.
+            let columns = self.schema_columns(schema_index)?;
+            if let Some((series_id, column)) = (0u32..)
+                .zip(columns.iter().copied())
+                .find(|&(series_id, column)| column != series_id)
+            {
+                return Err(corrupted(format!(
+                    "schema {schema_index}, series {series_id} has column {column}; a series' \
+                     column is its ID"
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a handle is one this registry has issued.
+    ///
+    /// Handles can be built by hand ([`SeriesHandle::new`]), and a handle's
+    /// column indexes straight into a slab, so a handle is checked against
+    /// the registry before it is used.
+    #[inline]
+    #[must_use]
+    pub fn contains(&self, handle: SeriesHandle) -> bool {
+        // Columns are handed out in step with series IDs, so a registered
+        // series has column == series_id < count.
+        self.next_series_id
+            .get(handle.schema_index)
+            .is_some_and(|&count| handle.series_id < count && handle.column == handle.series_id)
+    }
+
     fn validate_name(&self, name: &str) -> Result<()> {
         if name.is_empty() {
             return Err(SeriesError::InvalidLabel {

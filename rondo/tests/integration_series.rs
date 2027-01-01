@@ -57,7 +57,7 @@ fn test_series_registration_integration() -> Result<()> {
     )?;
 
     // Sync registry to slab
-    registry.sync_to_slabs(&mut [&mut slab])?;
+    registry.sync_to_slabs(0, &mut [&mut slab])?;
 
     // Verify slab state
     assert_eq!(slab.series_count(), 2);

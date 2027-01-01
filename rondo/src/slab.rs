@@ -397,6 +397,20 @@ impl SlabRef<'_> {
         unsafe { load_u32(self.base, field::SERIES_COUNT) }
     }
 
+    /// Returns the column the series directory gives a series, or `None` if
+    /// the series ID is out of range or has no column.
+    #[must_use]
+    pub fn series_column(&self, series_id: u32) -> Option<u32> {
+        if series_id >= self.geometry.max_series {
+            return None;
+        }
+        let offset = self.layout.directory_offset(series_id);
+        // SAFETY: series_id is below max_series, so the entry is inside the
+        // series directory, which is inside the mapping and 4-byte aligned.
+        let column = unsafe { load_u32(self.base, offset) };
+        (column != u32::MAX).then_some(column)
+    }
+
     /// Loads the write sequence: odd while a write is in progress.
     #[inline]
     #[must_use]
@@ -1044,11 +1058,6 @@ impl Slab {
         self.view().series_count()
     }
 
-    /// Updates the number of registered series.
-    pub(crate) fn set_series_count(&mut self, count: u32) {
-        self.store_header_u32(field::SERIES_COUNT, count, Ordering::Relaxed);
-    }
-
     /// Stores a slot's timestamp. Only inside a write.
     ///
     /// # Safety
@@ -1100,25 +1109,86 @@ impl Slab {
     ///
     /// Returns `None` if the series ID is out of range or has no column.
     pub fn get_series_column(&self, series_id: u32) -> Option<u32> {
-        if series_id >= self.max_series() {
-            return None;
-        }
-        let offset = self.layout.directory_offset(series_id);
-        // SAFETY: series_id is below max_series, so the entry is inside the
-        // series directory, which is inside the mapping and 4-byte aligned.
-        let column = unsafe { load_u32(self.mmap.as_ptr(), offset) };
-        (column != u32::MAX).then_some(column)
+        self.view().series_column(series_id)
     }
 
-    /// Sets the column for a series in the series directory.
-    ///
-    /// `series_id` must be below `max_series`.
-    pub(crate) fn set_series_column(&mut self, series_id: u32, column: u32) {
+    /// Stores one series directory entry.
+    fn set_series_column(&mut self, series_id: u32, column: u32) {
         assert!(series_id < self.geometry.max_series);
         let offset = self.layout.directory_offset(series_id);
         // SAFETY: series_id is below max_series, so the entry is inside the
         // series directory, which is inside the mapping and 4-byte aligned.
         unsafe { self.cell_u32(offset) }.store(column, Ordering::Relaxed);
+    }
+
+    /// Sets the slab's registered series: `columns[id]` is the column of
+    /// series `id`.
+    ///
+    /// This is the only way to change the series directory and the series
+    /// count. The count decides how many columns a reused slot is cleared
+    /// for, so a wrong one either leaves stale values or reaches outside
+    /// the slab; it is therefore only ever stored together with a directory
+    /// that was checked against this slab.
+    ///
+    /// Columns must be handed out densely: `columns` has to be a permutation
+    /// of `0..columns.len()`. That is what makes "the first `count` columns"
+    /// the registered ones.
+    ///
+    /// The entries are stored first and the count last, and the call can be
+    /// repeated with the same result. A process that stops in the middle
+    /// leaves the old count with some newer entries, which the next call
+    /// puts right.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlabIoError::InvalidSeriesDirectory`] if there are more
+    /// columns than the slab has, or if they are not a permutation of
+    /// `0..columns.len()`. Nothing is changed then.
+    pub fn set_series_directory(&mut self, columns: &[u32]) -> Result<()> {
+        let invalid = |reason: String| SlabIoError::InvalidSeriesDirectory {
+            path: self.path.clone(),
+            reason,
+        };
+
+        let max_series = self.geometry.max_series;
+        let count = u32::try_from(columns.len())
+            .ok()
+            .filter(|&count| count <= max_series)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{} series, but the slab has room for {max_series}",
+                    columns.len()
+                ))
+            })?;
+
+        let mut seen = vec![false; columns.len()];
+        for (series_id, &column) in columns.iter().enumerate() {
+            match seen.get_mut(column as usize) {
+                Some(taken) if !*taken => *taken = true,
+                Some(_) => {
+                    return Err(invalid(format!(
+                        "column {column} is given to more than one series"
+                    ))
+                    .into());
+                }
+                None => {
+                    return Err(invalid(format!(
+                        "series {series_id} has column {column}, but {count} series take                          columns 0 to {}",
+                        count.saturating_sub(1)
+                    ))
+                    .into());
+                }
+            }
+        }
+
+        for (series_id, &column) in (0..count).zip(columns) {
+            self.set_series_column(series_id, column);
+        }
+        for series_id in count..max_series {
+            self.set_series_column(series_id, u32::MAX);
+        }
+        self.store_header_u32(field::SERIES_COUNT, count, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Syncs the memory-mapped data to disk.
@@ -1161,6 +1231,10 @@ impl Slab {
 
     fn set_write_cursor(&mut self, pos: u32) {
         self.store_header_u32(field::WRITE_CURSOR, pos, Ordering::Relaxed);
+    }
+
+    fn set_series_count(&mut self, count: u32) {
+        self.store_header_u32(field::SERIES_COUNT, count, Ordering::Relaxed);
     }
 }
 
@@ -1913,6 +1987,49 @@ mod tests {
         drop(Slab::create(&path, &lease, 1, 10, 4, 1_000_000_000).unwrap());
         assert!(refused(Slab::open(&path, &other)));
         Slab::open(&path, &lease).unwrap();
+    }
+
+    #[test]
+    fn test_series_directory_is_set_whole_or_not_at_all() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("directory.slab");
+        let mut slab = testing::create(&path, 1, 10, 4, 1_000_000_000).unwrap();
+        let directory = |slab: &Slab| -> Vec<Option<u32>> {
+            (0..5).map(|id| slab.get_series_column(id)).collect()
+        };
+
+        slab.set_series_directory(&[0, 1, 2]).unwrap();
+        assert_eq!(slab.series_count(), 3);
+        assert_eq!(directory(&slab), [Some(0), Some(1), Some(2), None, None]);
+        let before = snapshot(&path);
+
+        // Too many, out of range, and used twice: each refused, nothing
+        // changed.
+        for bad in [&[0, 1, 2, 3, 4][..], &[0, 3], &[0, 4], &[1, 1], &[u32::MAX]] {
+            let error = slab.set_series_directory(bad).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    crate::error::RondoError::SlabIo(SlabIoError::InvalidSeriesDirectory { .. })
+                ),
+                "{bad:?}: {error}"
+            );
+            assert_eq!(snapshot(&path), before, "{bad:?}");
+        }
+
+        // The same again changes nothing; any permutation is accepted.
+        slab.set_series_directory(&[0, 1, 2]).unwrap();
+        assert_eq!(snapshot(&path), before);
+        slab.set_series_directory(&[2, 0, 1, 3]).unwrap();
+        assert_eq!(slab.series_count(), 4);
+        assert_eq!(directory(&slab), [Some(2), Some(0), Some(1), Some(3), None]);
+
+        // Fewer series: the entries that no longer apply are emptied.
+        slab.set_series_directory(&[0]).unwrap();
+        assert_eq!(slab.series_count(), 1);
+        assert_eq!(directory(&slab), [Some(0), None, None, None, None]);
+        slab.set_series_directory(&[]).unwrap();
+        assert_eq!(slab.series_count(), 0);
     }
 
     #[test]

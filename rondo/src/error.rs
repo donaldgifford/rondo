@@ -325,6 +325,15 @@ pub enum SlabIoError {
         reason: String,
     },
 
+    /// A series directory that does not fit the slab.
+    #[error("invalid series directory for slab '{path}': {reason}")]
+    InvalidSeriesDirectory {
+        /// The slab file path.
+        path: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+
     /// A slot index that the slab does not have.
     #[error("slot {slot} is out of range: the slab has {slot_count} slots")]
     InvalidSlot {

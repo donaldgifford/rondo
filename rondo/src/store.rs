@@ -495,13 +495,33 @@ impl Store {
             SeriesRegistry::new(schemas.clone())
         };
 
-        Ok(Self {
+        let mut store = Self {
             path,
             schemas,
             registry,
             rings,
             _lease: lease,
-        })
+        };
+
+        // The index is the record of what is registered; the slabs carry a
+        // copy. Writing it again on every open repairs a registration that
+        // stopped between the two, and refuses an index the slabs cannot
+        // hold.
+        for schema_index in 0..store.schemas.len() {
+            store.sync_schema(schema_index)?;
+        }
+
+        Ok(store)
+    }
+
+    /// Writes a schema's series directory and series count to each of its
+    /// tiers' slabs, from the registry.
+    fn sync_schema(&mut self, schema_index: usize) -> Result<()> {
+        let mut slabs: Vec<&mut Slab> = self.rings[schema_index]
+            .iter_mut()
+            .map(RingBuffer::slab_mut)
+            .collect();
+        self.registry.sync_to_slabs(schema_index, &mut slabs)
     }
 
     /// Registers a new time series and returns a handle for efficient writes.
@@ -539,18 +559,13 @@ impl Store {
         // Register with series registry
         let handle = self.registry.register(name, labels)?;
 
-        // Sync the new series to all tier slabs for this schema
-        let schema_index = handle.schema_index;
-        let mut slab_refs: Vec<&mut Slab> = self.rings[schema_index]
-            .iter_mut()
-            .map(|ring| ring.slab_mut())
-            .collect();
-
-        self.registry.sync_to_slabs(&mut slab_refs)?;
-
-        // Persist the updated series registry
+        // Persist the index first, by rename. A reader that sees the new
+        // series count in a slab then always finds the series in the index.
         let series_index_path = self.path.join(SERIES_INDEX_FILE);
         self.registry.save(&series_index_path)?;
+
+        // Then tell every tier of this schema, and only of this schema.
+        self.sync_schema(handle.schema_index)?;
 
         Ok(handle)
     }

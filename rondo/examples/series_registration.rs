@@ -149,8 +149,9 @@ fn main() -> Result<()> {
         5_000_000_000, // 5 seconds in nanoseconds
     )?;
 
-    // Sync registry to slabs
-    registry.sync_to_slabs(&mut [&mut cpu_slab, &mut memory_slab])?;
+    // Sync each schema's series to that schema's slabs (one tier each here)
+    registry.sync_to_slabs(cpu_handle1.schema_index, &mut [&mut cpu_slab])?;
+    registry.sync_to_slabs(memory_handle.schema_index, &mut [&mut memory_slab])?;
 
     println!(
         "   ✅ CPU slab: {} series registered",
