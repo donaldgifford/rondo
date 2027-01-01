@@ -43,6 +43,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(vmm)* Fix clippy lints for Rust 1.93 (manual_range_contains, collapsible_if)
 - *(vmm)* Fix clippy lints in block device (cast_possible_truncation, collapsible_if)
 - Avoid a pipefail race in labels.sh that newer shellcheck flags
+- *(slab)* Load from a read-only mapping without atomics (12A)
+- *(slab)* [**breaking**] One writer per store, and undo an interrupted write (12B)
+- *(series)* [**breaking**] Give each schema's tiers that schema's series (12C)
+- *(store)* [**breaking**] Refuse what is out of range before it is used (12D)
 
 ### Refactor
 
@@ -76,6 +80,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 ### Testing
 
 - *(store)* Add end-to-end integration tests for store lifecycle
+- *(slab)* Prove the reader and writer contract with processes and Miri (12E)
 
 ### Miscellaneous Tasks
 
