@@ -243,7 +243,7 @@ A tier holds one lap: the interval of its newest row and the `slot_count - 1` in
 Two things follow:
 
 - A slot that has not been written since an earlier lap still holds that lap's row. After a gap in recording there can be many. They are not retained and are not returned, although the bytes stay until the slot is written again.
-- A write for an interval older than the lap is refused with `RecordError::Expired` and stores nothing. Its slot belongs to a newer row, and storing it would replace that row with an older one. A write that is late but inside the lap fills its own slot.
+- A write for an interval older than the lap is refused with `RecordError::Expired` and stores nothing. Its slot belongs to a newer row, and storing it would replace that row with an older one. A write that is late but inside the lap fills its own slot. `Store::record_batch` asks every schema the batch touches before it writes to any of them, so a batch that one schema refuses changes no slab. (That is about a batch that can be refused beforehand. A process that stops between two schemas' writes leaves the first one's written: a batch is not a transaction across slabs.)
 
 ## Sentinel Values
 

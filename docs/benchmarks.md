@@ -145,6 +145,7 @@ iteration, which is the worst case for a write.
 | 2027-01-01 | Handles checked against the series index; batches checked whole before writing | 9.2 ns | 9.3 ns each | 576 ns |
 | 2027-01-02 | A write refused while another is open; store order pinned with compiler fences | 9.1 ns | 9.2 ns each | 581 ns |
 | 2027-01-02 | Newest interval kept by the ring; a write older than the lap refused | 9.3 ns | 9.2 ns each | 578 ns |
+| 2027-01-02 | Batch retention checked for every schema first; groups in a `BTreeMap` | 9.0 ns | 9.2 ns each | 357 ns |
 
 Measured on x86_64 Linux 6.18, Rust 1.101, with
 `cargo bench -p rondo --bench record -- --warm-up-time 1 --measurement-time 3`.
@@ -214,3 +215,13 @@ and 8.9 ns for one series; 280 and 273 ns, then 275 and 276 ns for 30
 series; 578 and 584 ns, then 574 and 583 ns for a batch of 30. The runs
 overlap the row before them, so neither change is one this benchmark can
 tell from noise.
+
+**2027-01-02, the batch preflight.** `Store::record_batch` asks the ring of
+every entry whether it still retains the timestamp before it writes to
+any, which is one division and two compares an entry. It also groups the
+entries by schema in a `BTreeMap` where it used a `HashMap`, so that
+schemas are written in the same order every time. The second change is
+the one that shows: a batch of 30 went from 574 and 583 ns to 354 and
+359 ns, and a batch of 100 from about 1.7 µs to 0.97 and 0.99 µs, because
+a one-key `BTreeMap` does not hash. `record` is not touched: 8.7 and
+9.2 ns, 276 ns for 30 series.

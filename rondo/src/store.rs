@@ -70,7 +70,7 @@
 //! # }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -746,8 +746,9 @@ impl Store {
         timestamp_ns: u64,
     ) -> Result<()> {
         // Everything that can refuse the batch is checked first, so that a
-        // batch is recorded whole or not at all: the timestamp, every handle
-        // and every value.
+        // batch is recorded whole or not at all: the timestamp, every handle,
+        // every value, and whether every schema the batch touches still
+        // retains the timestamp.
         if timestamp_ns == 0 {
             return Err(RecordError::InvalidTimestamp {
                 timestamp: timestamp_ns,
@@ -768,10 +769,15 @@ impl Store {
                 }
                 .into());
             }
+            // The same check the ring makes when it writes. Made here for
+            // every ring before the first of them is written to: one schema
+            // can still keep an interval that another has let go.
+            self.rings[handle.schema_index][0].check_write(timestamp_ns)?;
         }
 
-        // Group entries by schema index
-        let mut schema_groups: HashMap<usize, Vec<(u32, f64)>> = HashMap::new();
+        // Group entries by schema index. Ordered, so that the schemas are
+        // written in the same order every time.
+        let mut schema_groups: BTreeMap<usize, Vec<(u32, f64)>> = BTreeMap::new();
 
         for &(handle, value) in entries {
             schema_groups

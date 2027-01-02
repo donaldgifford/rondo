@@ -97,6 +97,23 @@ impl RingBuffer {
         self.slab
     }
 
+    /// Whether a write at `timestamp_ns` would be accepted as far as the
+    /// ring's retention goes, without writing anything.
+    ///
+    /// [`RingBuffer::write`] and [`RingBuffer::write_batch`] make this same
+    /// check. It is public so that a caller about to write to several rings
+    /// can ask all of them first, and write to none if one refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecordError::Expired`] if the timestamp's interval is older
+    /// than the ring keeps.
+    #[inline]
+    pub fn check_write(&self, timestamp_ns: u64) -> Result<()> {
+        let (_, interval_start_ns) = self.locate(timestamp_ns);
+        self.check_retained(timestamp_ns, interval_start_ns)
+    }
+
     /// Refuses a timestamp from before the oldest interval the ring keeps.
     ///
     /// Its slot holds a newer row, possibly the newest. Writing it there
