@@ -367,16 +367,14 @@ impl ConsolidationEngine {
             // First run - start from oldest available data
             source_ring.oldest_timestamp().unwrap_or(0)
         } else {
-            // Continue from last processed + source tier interval
-            #[allow(clippy::cast_possible_truncation)]
-            // Duration nanos fit in u64 for practical intervals
-            {
-                last_processed + source_tier.interval.as_nanos() as u64
-            }
+            // Continue from last processed + source tier interval. The
+            // interval is the slab's own: it was checked against the tier
+            // when the store was opened, and it is already a u64.
+            last_processed.saturating_add(source_ring.slab().interval_ns())
         };
 
         // Add 1 to include the newest timestamp (ring.read end is exclusive)
-        let end_timestamp = source_newest.map_or(0, |t| t + 1);
+        let end_timestamp = source_newest.map_or(0, |t| t.saturating_add(1));
 
         // Skip if no new data
         if start_timestamp >= end_timestamp {
@@ -445,15 +443,15 @@ impl ConsolidationEngine {
         source_ring: &RingBuffer,
         dest_ring: &mut RingBuffer,
         _source_tier: &TierConfig,
-        dest_tier: &TierConfig,
+        _dest_tier: &TierConfig,
         consolidation_fn: ConsolidationFn,
         start_timestamp: u64,
         end_timestamp: u64,
         max_series: u32,
     ) -> Result<usize> {
-        #[allow(clippy::cast_possible_truncation)]
-        // Duration nanos fit in u64 for practical intervals
-        let dest_interval_ns = dest_tier.interval.as_nanos() as u64;
+        // The slab's interval: checked against the tier at open, nonzero,
+        // and already a u64.
+        let dest_interval_ns = dest_ring.slab().interval_ns();
         let mut operations = 0;
 
         // Create all consolidation windows first
@@ -535,7 +533,6 @@ impl ConsolidationEngine {
 mod tests {
     use super::*;
     use crate::schema::{LabelMatcher, TierConfig};
-    use crate::slab::Slab;
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -566,16 +563,22 @@ mod tests {
 
     fn create_test_rings(temp_dir: &tempfile::TempDir, schema: &SchemaConfig) -> Vec<RingBuffer> {
         let mut rings = Vec::new();
+        // One lease for the directory, shared by its slabs, as a store does.
+        let lease = crate::lease::WriterLease::acquire(temp_dir.path()).unwrap();
 
         for (tier_index, tier) in schema.tiers.iter().enumerate() {
             let slab_path = temp_dir.path().join(format!("tier_{}.slab", tier_index));
+            // A test that "restarts" wants fresh slabs. Slab::create never
+            // overwrites a file, so remove the old one first.
+            let _ = std::fs::remove_file(&slab_path);
             #[allow(clippy::cast_possible_truncation)] // Test values are small
             let slot_count = (tier.retention.as_nanos() / tier.interval.as_nanos()) as u32;
             #[allow(clippy::cast_possible_truncation)]
             let interval_ns = tier.interval.as_nanos() as u64;
 
-            let slab = Slab::create(
+            let slab = crate::slab::Slab::create(
                 slab_path,
+                &lease,
                 0x1234567890abcdef,
                 slot_count,
                 schema.max_series,

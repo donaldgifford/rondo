@@ -68,6 +68,21 @@ pub enum StoreError {
         reason: String,
     },
 
+    /// An existing store has no series index.
+    ///
+    /// The index is the only record of which series is in which column. A
+    /// store is not opened without it: starting again from an empty index
+    /// would hand the columns of the old series, with their data, to new
+    /// ones.
+    #[error(
+        "store has no series index at '{path}'; it is not opened without one, because the \
+         index is the only record of which series owns which column"
+    )]
+    SeriesIndexMissing {
+        /// The path the index was expected at.
+        path: String,
+    },
+
     /// Schema validation failed when opening an existing store.
     #[error(
         "schema validation failed: existing schema hash {existing:x} does not match expected {expected:x}"
@@ -93,9 +108,17 @@ pub enum StoreError {
         source: std::io::Error,
     },
 
-    /// Store is already locked by another process.
-    #[error("store is locked by another process")]
-    StoreLocked,
+    /// Another writer holds the store's writer lease.
+    ///
+    /// A store has one writer at a time, across processes. The other writer
+    /// may be another `Store` in this process. Readers are not affected: open
+    /// a [`StoreReader`](crate::reader::StoreReader) to read a store that is
+    /// being written.
+    #[error("store '{path}' already has an active writer")]
+    WriterAlreadyActive {
+        /// The store directory.
+        path: String,
+    },
 }
 
 /// Errors that can occur during series registration.
@@ -160,6 +183,34 @@ pub enum RecordError {
         reason: String,
     },
 
+    /// A column that the ring buffer's slab does not have.
+    #[error("series column {column} is out of range: the slab has {max_series} columns")]
+    InvalidColumn {
+        /// The column asked for.
+        column: u32,
+        /// The number of columns the slab has.
+        max_series: u32,
+    },
+
+    /// The timestamp is older than anything the tier still keeps.
+    ///
+    /// A ring holds the newest row's interval and the `slot_count - 1`
+    /// before it. A point from before that has no slot of its own: the
+    /// slot its interval maps to holds a newer row, which storing the point
+    /// would destroy. Nothing is written.
+    #[error(
+        "timestamp {timestamp} is older than the tier retains: its newest row is at \
+         {newest_interval_start} and it keeps {slot_count} intervals"
+    )]
+    Expired {
+        /// The timestamp that was refused.
+        timestamp: u64,
+        /// Start of the interval of the tier's newest row.
+        newest_interval_start: u64,
+        /// The number of intervals the tier keeps.
+        slot_count: u32,
+    },
+
     /// Write would exceed the ring buffer bounds.
     #[error("write would exceed ring buffer capacity")]
     BufferOverflow,
@@ -191,6 +242,15 @@ pub enum QueryError {
     InvalidSeriesHandle {
         /// The invalid handle.
         handle: u64,
+    },
+
+    /// A column that the ring buffer's slab does not have.
+    #[error("series column {column} is out of range: the slab has {max_series} columns")]
+    InvalidColumn {
+        /// The column asked for.
+        column: u32,
+        /// The number of columns the slab has.
+        max_series: u32,
     },
 
     /// No data available for the requested time range.
@@ -301,6 +361,63 @@ pub enum SlabIoError {
         path: String,
         /// Description of the corruption.
         reason: String,
+    },
+
+    /// A writer stopped inside a write and the slab cannot be repaired
+    /// automatically.
+    ///
+    /// The slab is left exactly as it was found. Readers keep reporting its
+    /// points as contended. Nothing is published until the slab is repaired
+    /// or the store is created again.
+    #[error("slab '{path}' needs recovery: {reason}")]
+    RecoveryRequired {
+        /// The slab file path.
+        path: String,
+        /// Why the interrupted write could not be identified or undone.
+        reason: String,
+    },
+
+    /// A slab shape that cannot be created.
+    #[error("cannot create slab '{path}': {reason}")]
+    InvalidGeometry {
+        /// The slab file path.
+        path: String,
+        /// What is wrong with the shape.
+        reason: String,
+    },
+
+    /// A series directory that does not fit the slab.
+    #[error("invalid series directory for slab '{path}': {reason}")]
+    InvalidSeriesDirectory {
+        /// The slab file path.
+        path: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+
+    /// A slot index that the slab does not have.
+    #[error("slot {slot} is out of range: the slab has {slot_count} slots")]
+    InvalidSlot {
+        /// The slot asked for.
+        slot: u32,
+        /// The number of slots the slab has.
+        slot_count: u32,
+    },
+
+    /// The slab file is already open for writing, in this process or another.
+    #[error("slab '{path}' is already open for writing")]
+    AlreadyOpenForWriting {
+        /// The slab file path.
+        path: String,
+    },
+
+    /// A writable slab was asked for without the lease of its directory.
+    #[error("slab '{path}' is not inside the directory of the writer lease ('{lease_dir}')")]
+    NotCoveredByLease {
+        /// The slab file path.
+        path: String,
+        /// The directory the lease covers.
+        lease_dir: String,
     },
 
     /// Attempted to access beyond slab boundaries.

@@ -12,6 +12,9 @@ categories = ["database", "embedded"]
 [features]
 default = []
 prometheus-remote-write = ["dep:prost", "dep:reqwest", "dep:snap"]
+# Builds `Slab::open_with_recovery_gate`, with which a test process stops
+# itself inside a recovery. For rondo's own tests; nothing else should enable it.
+recovery-test-hook = []
 
 [dependencies]
 serde = { workspace = true }
@@ -27,6 +30,10 @@ criterion = { workspace = true }
 tempfile = "3.8"
 prost = { workspace = true }
 snap = { workspace = true }
+
+[[test]]
+name = "integration_process"
+required-features = ["recovery-test-hook"]
 
 [[bench]]
 name = "record"

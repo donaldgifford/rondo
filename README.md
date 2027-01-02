@@ -62,6 +62,37 @@ for (timestamp, value) in result {
 }
 ```
 
+## Reading a store from another process
+
+The process that records owns the store. Anything else opens it with
+`StoreReader`, which needs only read permission, takes the schemas from the
+store itself, and sees new points as they are written:
+
+```rust,no_run
+use rondo::StoreReader;
+
+let mut reader = StoreReader::open("./my_metrics")?;
+reader.refresh()?; // pick up series registered since the last look
+for handle in reader.handles() {
+    let (name, _labels) = reader.series_info(&handle).unwrap();
+    let latest = reader.query_auto(handle, 1, u64::MAX)?.last();
+    println!("{name}: {latest:?}");
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+A store has one writer at a time: a second `Store::open` on the same
+directory, in any process, fails with `WriterAlreadyActive` while the first
+is alive. Readers are never refused.
+
+A reader never returns a point that was half-written. While a write is in
+progress it leaves the points it cannot read out of the result and counts
+them (`QueryResult::contended()`), and a result is not a snapshot of a
+range. If the writer's process dies inside a write, readers keep reporting
+contention until a writer opens the store again, which undoes that one
+write. See "How a write is published" in
+[docs/storage-format.md](docs/storage-format.md).
+
 ## CLI
 
 The `rondo-cli` crate provides a command-line tool for inspecting and querying stores:

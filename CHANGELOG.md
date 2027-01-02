@@ -29,6 +29,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(remote-write)* Add --external-labels and scale benchmark remote-write
 - *(vmm)* Redesign scale dashboard for fleet-level storytelling
 - *(vmm)* Run the demo guest locally, on NixOS as well as Debian
+- *(slab)* [**breaking**] Let a second process read a store safely
 
 ### Bug Fixes
 
@@ -42,6 +43,17 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(vmm)* Fix clippy lints for Rust 1.93 (manual_range_contains, collapsible_if)
 - *(vmm)* Fix clippy lints in block device (cast_possible_truncation, collapsible_if)
 - Avoid a pipefail race in labels.sh that newer shellcheck flags
+- *(slab)* Load from a read-only mapping without atomics (12A)
+- *(slab)* [**breaking**] One writer per store, and undo an interrupted write (12B)
+- *(series)* [**breaking**] Give each schema's tiers that schema's series (12C)
+- *(store)* [**breaking**] Refuse what is out of range before it is used (12D)
+- *(slab)* Make every shared access atomic, on both sides (12H)
+- *(slab)* Give each slab file one writable owner (12I)
+- *(slab)* Refuse a write while another is open, in every build (12J)
+- *(store)* Do not open a store without its series index (12K)
+- *(ring)* Read a sparse ring the same before and after a reopen (12L)
+- *(store)* Check a batch's retention for every schema first (12M)
+- *(slab)* Keep expired rows expired across a recovery (12N)
 
 ### Refactor
 
@@ -61,6 +73,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Check off tasks 4.4, 4.7 and Phase 4 acceptance in IMPLEMENTATION.md
 - Add Benchmark B results from 10/50/100 VM scale test
 - Describe the just and mise setup, add CONTRIBUTING and SECURITY
+- Add investigations into cross-process readers and slab access
 
 ### Performance
 
@@ -74,6 +87,9 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 ### Testing
 
 - *(store)* Add end-to-end integration tests for store lifecycle
+- *(slab)* Prove the reader and writer contract with processes and Miri (12E)
+- *(store)* Do not take a reused inode number for the same file
+- *(slab)* Run the multi-process tests one at a time in a process
 
 ### Miscellaneous Tasks
 

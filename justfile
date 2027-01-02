@@ -25,6 +25,14 @@ vmm_cmdline := "console=ttyS0 earlyprintk=ttyS0 reboot=k panic=1 noapic notsc cl
 vmm_remote_write := "https://prometheus.fartlab.dev/api/v1/write"
 vmm_guest_build := "cd rondo-demo-vmm/guest && ./build.sh && cd " + vmm_dir
 
+# The nightly that `just miri` runs. Miri ships only with nightly, so this is
+# a third toolchain next to the development one (mise.toml) and the minimum
+# supported one (Cargo.toml). Nothing is built or released with it. CI reads
+# both values from here.
+
+miri_toolchain := "nightly-2026-12-20"
+miri_flags := "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
+
 _default:
     @just --list --unsorted
 
@@ -98,6 +106,24 @@ lint: clippy deny lint-yaml lint-actions lint-md lint-shell
 test *args:
     cargo nextest run {{ packages }} --all-features {{ args }}
 
+# Run the test suite in a release build, where debug assertions are off
+[group('test')]
+test-release *args:
+    cargo nextest run {{ packages }} --all-features --release {{ args }}
+
+# Run the slab code over plain memory under Miri (installs the pinned nightly)
+[group('test')]
+miri *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rustup toolchain install "{{ miri_toolchain }}" --profile minimal \
+        --component miri --component rust-src --no-self-update
+    # `rustup run`, because under mise `cargo` is not rustup's proxy and does
+    # not understand `+toolchain`. Its own target directory, so that it does
+    # not evict the ordinary build.
+    MIRIFLAGS="{{ miri_flags }}" CARGO_TARGET_DIR=target/miri \
+        rustup run "{{ miri_toolchain }}" cargo miri test -p rondo --lib pure_buffer {{ args }}
+
 # Run the doctests, which nextest does not
 [group('test')]
 test-doc:
@@ -164,7 +190,7 @@ check: fmt-check clippy test
 
 # Everything CI runs, plus the repo linters
 [group('gate')]
-ci: fmt-check lint test test-doc doc
+ci: fmt-check lint test test-release test-doc doc
     @echo "✓ CI checks passed"
 
 # ─── Remote VMM (Linux/KVM box) ──────────────────────────────────────────

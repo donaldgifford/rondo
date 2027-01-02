@@ -46,8 +46,10 @@ fn test_series_registration_integration() -> Result<()> {
 
     // Create a slab for the schema
     let slab_path = temp_dir.path().join("test.slab");
+    let lease = rondo::lease::WriterLease::acquire(temp_dir.path())?;
     let mut slab = Slab::create(
         &slab_path,
+        &lease,
         schema.stable_hash(),
         3600, // 1 hour of 1-second samples
         schema.max_series,
@@ -55,7 +57,7 @@ fn test_series_registration_integration() -> Result<()> {
     )?;
 
     // Sync registry to slab
-    registry.sync_to_slabs(&mut [&mut slab])?;
+    registry.sync_to_slabs(0, &mut [&mut slab])?;
 
     // Verify slab state
     assert_eq!(slab.series_count(), 2);

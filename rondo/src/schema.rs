@@ -283,6 +283,16 @@ impl TierConfig {
             .into());
         }
 
+        if self.interval_ns().is_none() {
+            return Err(SchemaError::InvalidTierConfig {
+                reason: format!(
+                    "interval ({:?}) does not fit in 64 bits of nanoseconds",
+                    self.interval
+                ),
+            }
+            .into());
+        }
+
         // Check that slot count is reasonable
         let slot_count = self.slot_count();
         if slot_count > MAX_SLOTS_PER_TIER {
@@ -307,16 +317,21 @@ impl TierConfig {
     /// Returns 0 if the durations are invalid or too large to represent.
     #[allow(clippy::cast_possible_truncation)] // Intentional for performance-critical path
     pub fn slot_count(&self) -> u64 {
-        // Use nanoseconds for precise division
-        // Note: We accept truncation here as durations > u64::MAX nanos are impractical
-        let retention_nanos = self.retention.as_nanos() as u64;
-        let interval_nanos = self.interval.as_nanos() as u64;
-
+        // In u128, so that no duration is cut short on the way. A count that
+        // does not fit a u64 is reported as u64::MAX, which validate() then
+        // refuses as too many slots.
+        let interval_nanos = self.interval.as_nanos();
         if interval_nanos == 0 {
             return 0;
         }
+        u64::try_from(self.retention.as_nanos() / interval_nanos).unwrap_or(u64::MAX)
+    }
 
-        retention_nanos / interval_nanos
+    /// Returns the interval in nanoseconds, if it fits the `u64` a slab
+    /// stores it in. About 584 years does not.
+    #[must_use]
+    pub fn interval_ns(&self) -> Option<u64> {
+        u64::try_from(self.interval.as_nanos()).ok()
     }
 }
 

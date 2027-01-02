@@ -70,19 +70,21 @@
 //! # }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::consolidate::ConsolidationEngine;
-use crate::error::{QueryError, Result, StoreError};
-use crate::query::{QueryResult, analyze_coverage};
+use crate::error::{QueryError, RecordError, Result, SchemaError, StoreError};
+use crate::lease::WriterLease;
+use crate::query::{QueryResult, analyze_coverage, select_tier};
 use crate::ring::RingBuffer;
 use crate::schema::SchemaConfig;
 use crate::series::{SeriesHandle, SeriesRegistry};
-use crate::slab::Slab;
+use crate::slab::{Geometry, Slab};
 
 /// Metadata file format version.
 const METADATA_VERSION: u32 = 1;
@@ -91,7 +93,7 @@ const METADATA_VERSION: u32 = 1;
 const METADATA_FILE: &str = "meta.json";
 
 /// Name of the series index file in the store directory.
-const SERIES_INDEX_FILE: &str = "series_index.bin";
+pub(crate) const SERIES_INDEX_FILE: &str = "series_index.bin";
 
 /// Top-level store handle for rondo time-series storage.
 ///
@@ -113,6 +115,9 @@ pub struct Store {
     registry: SeriesRegistry,
     /// Ring buffers indexed by `[schema_index][tier_index]`.
     rings: Vec<Vec<RingBuffer>>,
+    /// The lease that makes this the store's only writer. Each slab holds a
+    /// clone; the lock is released when the store and its slabs are gone.
+    _lease: Arc<WriterLease>,
 }
 
 /// Metadata about a single tier in the store.
@@ -128,7 +133,9 @@ pub struct TierInfo {
     pub newest_timestamp: Option<u64>,
     /// Whether the tier is empty.
     pub is_empty: bool,
-    /// Whether the ring buffer has wrapped around.
+    /// Whether the retained rows wrap round the end of the slab: a row
+    /// older than the newest sits in a slot after it. Read from the slab, so
+    /// it is the same for a writer, a reader and a reopened store.
     pub has_wrapped: bool,
 }
 
@@ -149,6 +156,86 @@ struct SchemaWithHash {
     config: SchemaConfig,
     /// Pre-computed stable hash for validation.
     hash: u64,
+}
+
+/// The shape the slab of one tier must have, from its schema.
+///
+/// Used to create a slab, and to check one that is opened: the schema hash
+/// alone is the same for every tier of a schema, so it cannot tell a slab
+/// that is in another tier's place.
+///
+/// # Errors
+///
+/// Returns [`SchemaError::InvalidTierConfig`] if the tier's numbers do not
+/// fit the slab format, or describe a slab that cannot exist.
+pub(crate) fn tier_geometry(
+    schema: &SchemaConfig,
+    schema_hash: u64,
+    tier_index: usize,
+) -> Result<Geometry> {
+    let invalid = |reason: String| SchemaError::InvalidTierConfig {
+        reason: format!("schema '{}', tier {tier_index}: {reason}", schema.name),
+    };
+
+    let tier = schema
+        .tiers
+        .get(tier_index)
+        .ok_or_else(|| invalid("no such tier".to_string()))?;
+    let slot_count = u32::try_from(tier.slot_count())
+        .map_err(|_| invalid(format!("{} slots do not fit the format", tier.slot_count())))?;
+    let interval_ns = tier.interval_ns().ok_or_else(|| {
+        invalid(format!(
+            "interval {:?} does not fit in 64 bits of nanoseconds",
+            tier.interval
+        ))
+    })?;
+
+    let geometry = Geometry {
+        schema_hash,
+        slot_count,
+        max_series: schema.max_series,
+        interval_ns,
+    };
+    geometry.file_size().map_err(invalid)?;
+    Ok(geometry)
+}
+
+/// Checks that an opened slab has the shape its tier says it must.
+pub(crate) fn check_tier_geometry(
+    slab_path: &Path,
+    found: Geometry,
+    expected: Geometry,
+) -> Result<()> {
+    if found == expected {
+        return Ok(());
+    }
+    let reason = if found.schema_hash != expected.schema_hash {
+        format!(
+            "slab '{}' was made for schema hash {:016x}, but meta.json records {:016x}",
+            slab_path.display(),
+            found.schema_hash,
+            expected.schema_hash
+        )
+    } else {
+        format!(
+            "slab '{}' has {} slots of {} ns and {} columns, but meta.json gives its tier {} \
+             slots of {} ns and {} columns",
+            slab_path.display(),
+            found.slot_count,
+            found.interval_ns,
+            found.max_series,
+            expected.slot_count,
+            expected.interval_ns,
+            expected.max_series
+        )
+    };
+    Err(StoreError::CorruptedMetadata { reason }.into())
+}
+
+/// Packs a handle into the number the handle errors carry: the schema index
+/// in the high half, the column in the low half.
+pub(crate) fn handle_id(handle: SeriesHandle) -> u64 {
+    ((handle.schema_index as u64) << 32) | u64::from(handle.column)
 }
 
 impl Store {
@@ -199,21 +286,40 @@ impl Store {
             schema.validate()?;
         }
 
-        if path.exists() {
-            Self::open_existing(path, schemas)
-        } else {
-            Self::create_new(path, schemas)
+        // Every slab's shape is worked out before anything is created, so
+        // that a schema no slab can hold leaves nothing behind.
+        for schema in &schemas {
+            for tier_index in 0..schema.tiers.len() {
+                tier_geometry(schema, schema.stable_hash(), tier_index)?;
+            }
         }
-    }
 
-    /// Creates a new store directory with initial files.
-    fn create_new(path: PathBuf, schemas: Vec<SchemaConfig>) -> Result<Self> {
-        // Create main directory
+        // The directory has to exist to hold the lock file. Creating it is
+        // harmless if another writer turns out to own the store.
         fs::create_dir_all(&path).map_err(|e| StoreError::DirectoryAccess {
             path: path.display().to_string(),
             source: e,
         })?;
 
+        // Nothing below is decided or changed without the lease: whether the
+        // store exists, and every slab that is created, opened or repaired.
+        let lease = WriterLease::acquire(&path)?;
+
+        // meta.json is written last when a store is created, so it is there
+        // exactly when the store is complete.
+        if path.join(METADATA_FILE).exists() {
+            Self::open_with_schemas(path, schemas, lease)
+        } else {
+            Self::create_new(path, schemas, lease)
+        }
+    }
+
+    /// Creates a new store. The caller holds the lease.
+    fn create_new(
+        path: PathBuf,
+        schemas: Vec<SchemaConfig>,
+        lease: Arc<WriterLease>,
+    ) -> Result<Self> {
         // Create schema directories
         for (schema_index, _) in schemas.iter().enumerate() {
             let schema_dir = path.join(format!("schema_{}", schema_index));
@@ -223,50 +329,40 @@ impl Store {
             })?;
         }
 
-        // Write metadata file
-        let metadata = StoreMetadata {
-            version: METADATA_VERSION,
-            schemas: schemas
-                .iter()
-                .map(|config| SchemaWithHash {
-                    hash: config.stable_hash(),
-                    config: config.clone(),
-                })
-                .collect(),
-        };
-
-        let metadata_path = path.join(METADATA_FILE);
-        let metadata_json =
-            serde_json::to_string_pretty(&metadata).map_err(StoreError::MetadataSerialize)?;
-
-        fs::write(&metadata_path, metadata_json).map_err(|e| StoreError::DirectoryAccess {
-            path: metadata_path.display().to_string(),
-            source: e,
-        })?;
-
         // Create slab files for each schema×tier combination
         let mut rings = Vec::with_capacity(schemas.len());
 
         for (schema_index, schema) in schemas.iter().enumerate() {
             let mut schema_rings = Vec::with_capacity(schema.tiers.len());
 
-            for (tier_index, tier) in schema.tiers.iter().enumerate() {
+            for tier_index in 0..schema.tiers.len() {
                 let slab_path = path
                     .join(format!("schema_{}", schema_index))
                     .join(format!("tier_{}.slab", tier_index));
+                let geometry = tier_geometry(schema, schema.stable_hash(), tier_index)?;
 
-                #[allow(clippy::cast_possible_truncation)] // slot_count validated by TierConfig
-                let slot_count = tier.slot_count() as u32;
-                #[allow(clippy::cast_possible_truncation)]
-                // Duration nanos fit in u64 for practical intervals
-                let interval_ns = tier.interval.as_nanos() as u64;
+                // No meta.json means an earlier attempt to create this store
+                // did not finish, and no reader can have opened it. What it
+                // left is removed, not truncated.
+                match fs::remove_file(&slab_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(StoreError::DirectoryAccess {
+                            path: slab_path.display().to_string(),
+                            source: e,
+                        }
+                        .into());
+                    }
+                }
 
                 let slab = Slab::create(
                     slab_path,
-                    schema.stable_hash(),
-                    slot_count,
-                    schema.max_series,
-                    interval_ns,
+                    &lease,
+                    geometry.schema_hash,
+                    geometry.slot_count,
+                    geometry.max_series,
+                    geometry.interval_ns,
                 )?;
 
                 schema_rings.push(RingBuffer::new(slab));
@@ -282,17 +378,103 @@ impl Store {
         let series_index_path = path.join(SERIES_INDEX_FILE);
         registry.save(&series_index_path)?;
 
+        // Last, and by rename: the store exists for others from here on.
+        let metadata = StoreMetadata {
+            version: METADATA_VERSION,
+            schemas: schemas
+                .iter()
+                .map(|config| SchemaWithHash {
+                    hash: config.stable_hash(),
+                    config: config.clone(),
+                })
+                .collect(),
+        };
+        let metadata_path = path.join(METADATA_FILE);
+        let metadata_temp = path.join(format!("{METADATA_FILE}.tmp"));
+        let metadata_json =
+            serde_json::to_string_pretty(&metadata).map_err(StoreError::MetadataSerialize)?;
+        fs::write(&metadata_temp, metadata_json)
+            .and_then(|()| fs::rename(&metadata_temp, &metadata_path))
+            .map_err(|e| StoreError::DirectoryAccess {
+                path: metadata_path.display().to_string(),
+                source: e,
+            })?;
+
         Ok(Self {
             path,
             schemas,
             registry,
             rings,
+            _lease: lease,
         })
     }
 
-    /// Opens an existing store directory.
-    fn open_existing(path: PathBuf, schemas: Vec<SchemaConfig>) -> Result<Self> {
-        // Read and validate metadata
+    /// Opens an existing store with the schemas recorded in it.
+    ///
+    /// A store is self-describing: `meta.json` holds its schemas. Use this
+    /// when the program did not create the store and has no schema of its
+    /// own to check it against, such as a reader in another process or a
+    /// tool that inspects stores. [`Store::open`] is for a program that
+    /// brings its schemas and wants a mismatch reported.
+    ///
+    /// The slab files are checked against the hashes in `meta.json`, so a
+    /// store whose parts do not belong together is still refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no store at `path`, if its metadata
+    /// cannot be read or has an unsupported version, or if a slab file is
+    /// missing, corrupted, or was made for a different schema.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use rondo::store::Store;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let store = Store::open_existing("./vmm_metrics")?;
+    /// for handle in store.handles() {
+    ///     println!("{:?}", store.series_info(&handle));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn open_existing<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        // Fails here, before anything is created, if there is no store.
+        Self::read_schemas(&path)?;
+
+        let lease = WriterLease::acquire(&path)?;
+        let (schemas, hashes) = Self::read_schemas(&path)?;
+        Self::open_slabs(path, schemas, &hashes, lease)
+    }
+
+    /// Reads the schemas an existing store records, and the hash of each.
+    pub(crate) fn read_schemas(path: &Path) -> Result<(Vec<SchemaConfig>, Vec<u64>)> {
+        let metadata = Self::read_metadata(path)?;
+        for stored in &metadata.schemas {
+            // What meta.json says is taken as the shape of every slab, so it
+            // is held to the same rules as a schema that is passed in.
+            stored.config.validate()?;
+            let hash = stored.config.stable_hash();
+            if hash != stored.hash {
+                return Err(StoreError::CorruptedMetadata {
+                    reason: format!(
+                        "schema '{}' hashes to {hash:016x}, but meta.json records {:016x}",
+                        stored.config.name, stored.hash
+                    ),
+                }
+                .into());
+            }
+        }
+        Ok(metadata
+            .schemas
+            .into_iter()
+            .map(|stored| (stored.config, stored.hash))
+            .unzip())
+    }
+
+    /// Reads and version-checks a store's `meta.json`.
+    fn read_metadata(path: &Path) -> Result<StoreMetadata> {
         let metadata_path = path.join(METADATA_FILE);
         let metadata_json =
             fs::read_to_string(&metadata_path).map_err(|e| StoreError::DirectoryAccess {
@@ -303,7 +485,6 @@ impl Store {
         let metadata: StoreMetadata =
             serde_json::from_str(&metadata_json).map_err(StoreError::MetadataSerialize)?;
 
-        // Validate metadata version
         if metadata.version != METADATA_VERSION {
             return Err(StoreError::CorruptedMetadata {
                 reason: format!(
@@ -313,6 +494,17 @@ impl Store {
             }
             .into());
         }
+
+        Ok(metadata)
+    }
+
+    /// Opens an existing store directory, checking it against `schemas`.
+    fn open_with_schemas(
+        path: PathBuf,
+        schemas: Vec<SchemaConfig>,
+        lease: Arc<WriterLease>,
+    ) -> Result<Self> {
+        let metadata = Self::read_metadata(&path)?;
 
         // Validate schema count matches
         if schemas.len() != metadata.schemas.len() {
@@ -351,39 +543,87 @@ impl Store {
             }
         }
 
-        // Open existing slab files
-        let mut rings = Vec::with_capacity(schemas.len());
+        let hashes: Vec<u64> = metadata.schemas.iter().map(|stored| stored.hash).collect();
+        Self::open_slabs(path, schemas, &hashes, lease)
+    }
 
+    /// Opens the slab files and series index of an existing store.
+    ///
+    /// `hashes` are the schema hashes recorded in `meta.json`, one per
+    /// schema; each slab must carry its schema's.
+    fn open_slabs(
+        path: PathBuf,
+        schemas: Vec<SchemaConfig>,
+        hashes: &[u64],
+        lease: Arc<WriterLease>,
+    ) -> Result<Self> {
+        // The series index first, and whole. It is the only record of which
+        // series is in which column, so a store that exists is not opened
+        // without it: an empty one in its place would give the old series'
+        // columns, and their data, to the next series registered.
+        let registry = SeriesRegistry::load(path.join(SERIES_INDEX_FILE), schemas.clone())?;
+
+        let slab_path = |schema_index: usize, tier_index: usize| {
+            path.join(format!("schema_{schema_index}"))
+                .join(format!("tier_{tier_index}.slab"))
+        };
+
+        // Then every slab, read-only: its shape against its tier, and its
+        // series directory against the index. Nothing has been written yet,
+        // not even a recovery, so a store that fails here is as it was.
+        for (schema_index, schema) in schemas.iter().enumerate() {
+            for tier_index in 0..schema.tiers.len() {
+                let slab_path = slab_path(schema_index, tier_index);
+                let expected = tier_geometry(schema, hashes[schema_index], tier_index)?;
+                let slab = crate::slab::SlabView::open(&slab_path)?;
+                check_tier_geometry(&slab_path, slab.view().geometry(), expected)?;
+                registry.check_slab(schema_index, slab.view(), slab.path())?;
+            }
+        }
+
+        // Only now for writing, which undoes an interrupted write.
+        let mut rings = Vec::with_capacity(schemas.len());
         for (schema_index, schema) in schemas.iter().enumerate() {
             let mut schema_rings = Vec::with_capacity(schema.tiers.len());
-
             for tier_index in 0..schema.tiers.len() {
-                let slab_path = path
-                    .join(format!("schema_{}", schema_index))
-                    .join(format!("tier_{}.slab", tier_index));
-
-                let slab = Slab::open(slab_path)?;
+                let slab_path = slab_path(schema_index, tier_index);
+                let expected = tier_geometry(schema, hashes[schema_index], tier_index)?;
+                let slab = Slab::open(&slab_path, &lease)?;
+                // Again, now that the file cannot change under this writer.
+                check_tier_geometry(&slab_path, slab.geometry(), expected)?;
+                registry.check_slab(schema_index, slab.view(), slab.path())?;
                 schema_rings.push(RingBuffer::new(slab));
             }
-
             rings.push(schema_rings);
         }
 
-        // Load series registry
-        let series_index_path = path.join(SERIES_INDEX_FILE);
-        let registry = if series_index_path.exists() {
-            SeriesRegistry::load(&series_index_path, schemas.clone())?
-        } else {
-            // Handle case where series index doesn't exist (legacy or corrupted)
-            SeriesRegistry::new(schemas.clone())
-        };
-
-        Ok(Self {
+        let mut store = Self {
             path,
             schemas,
             registry,
             rings,
-        })
+            _lease: lease,
+        };
+
+        // The index is the record of what is registered; the slabs carry a
+        // copy. Writing it again on every open finishes a registration that
+        // stopped between the two. The checks above have made sure this
+        // only ever adds: no series a slab holds is moved or dropped.
+        for schema_index in 0..store.schemas.len() {
+            store.sync_schema(schema_index)?;
+        }
+
+        Ok(store)
+    }
+
+    /// Writes a schema's series directory and series count to each of its
+    /// tiers' slabs, from the registry.
+    fn sync_schema(&mut self, schema_index: usize) -> Result<()> {
+        let mut slabs: Vec<&mut Slab> = self.rings[schema_index]
+            .iter_mut()
+            .map(RingBuffer::slab_mut)
+            .collect();
+        self.registry.sync_to_slabs(schema_index, &mut slabs)
     }
 
     /// Registers a new time series and returns a handle for efficient writes.
@@ -421,18 +661,13 @@ impl Store {
         // Register with series registry
         let handle = self.registry.register(name, labels)?;
 
-        // Sync the new series to all tier slabs for this schema
-        let schema_index = handle.schema_index;
-        let mut slab_refs: Vec<&mut Slab> = self.rings[schema_index]
-            .iter_mut()
-            .map(|ring| ring.slab_mut())
-            .collect();
-
-        self.registry.sync_to_slabs(&mut slab_refs)?;
-
-        // Persist the updated series registry
+        // Persist the index first, by rename. A reader that sees the new
+        // series count in a slab then always finds the series in the index.
         let series_index_path = self.path.join(SERIES_INDEX_FILE);
         self.registry.save(&series_index_path)?;
+
+        // Then tell every tier of this schema, and only of this schema.
+        self.sync_schema(handle.schema_index)?;
 
         Ok(handle)
     }
@@ -465,7 +700,15 @@ impl Store {
     /// ```
     #[inline]
     pub fn record(&mut self, handle: SeriesHandle, value: f64, timestamp_ns: u64) -> Result<()> {
-        // Write to the highest resolution tier (tier 0) for this schema
+        if !self.registry.contains(handle) {
+            return Err(RecordError::InvalidHandle {
+                handle: handle_id(handle),
+            }
+            .into());
+        }
+
+        // Write to the highest resolution tier (tier 0) for this schema. The
+        // handle names a schema of this store, and a schema has a tier.
         self.rings[handle.schema_index][0].write(handle.column, value, timestamp_ns)
     }
 
@@ -502,8 +745,39 @@ impl Store {
         entries: &[(SeriesHandle, f64)],
         timestamp_ns: u64,
     ) -> Result<()> {
-        // Group entries by schema index
-        let mut schema_groups: HashMap<usize, Vec<(u32, f64)>> = HashMap::new();
+        // Everything that can refuse the batch is checked first, so that a
+        // batch is recorded whole or not at all: the timestamp, every handle,
+        // every value, and whether every schema the batch touches still
+        // retains the timestamp.
+        if timestamp_ns == 0 {
+            return Err(RecordError::InvalidTimestamp {
+                timestamp: timestamp_ns,
+            }
+            .into());
+        }
+        for &(handle, value) in entries {
+            if !self.registry.contains(handle) {
+                return Err(RecordError::InvalidHandle {
+                    handle: handle_id(handle),
+                }
+                .into());
+            }
+            if value.is_infinite() {
+                return Err(RecordError::InvalidValue {
+                    value,
+                    reason: "infinite values are not allowed".to_string(),
+                }
+                .into());
+            }
+            // The same check the ring makes when it writes. Made here for
+            // every ring before the first of them is written to: one schema
+            // can still keep an interval that another has let go.
+            self.rings[handle.schema_index][0].check_write(timestamp_ns)?;
+        }
+
+        // Group entries by schema index. Ordered, so that the schemas are
+        // written in the same order every time.
+        let mut schema_groups: BTreeMap<usize, Vec<(u32, f64)>> = BTreeMap::new();
 
         for &(handle, value) in entries {
             schema_groups
@@ -617,6 +891,13 @@ impl Store {
         start_ns: u64,
         end_ns: u64,
     ) -> Result<QueryResult<'_>> {
+        if !self.registry.contains(handle) {
+            return Err(QueryError::InvalidSeriesHandle {
+                handle: handle_id(handle),
+            }
+            .into());
+        }
+
         // Validate tier index
         let schema = &self.schemas[handle.schema_index];
         if tier >= schema.tiers.len() {
@@ -725,38 +1006,30 @@ impl Store {
             .into());
         }
 
-        let schema = &self.schemas[handle.schema_index];
-        let mut selected_tier = 0;
-        let mut best_coverage = false;
-
-        // Find the best tier based on retention coverage
-        for (tier_index, _tier_config) in schema.tiers.iter().enumerate() {
-            let ring = &self.rings[handle.schema_index][tier_index];
-            let oldest = ring.oldest_timestamp();
-            let newest = ring.newest_timestamp();
-
-            let (fully_covered, _) = analyze_coverage(oldest, newest, start_ns, end_ns);
-
-            if fully_covered {
-                // This tier fully covers the range, use it (prefer highest resolution)
-                selected_tier = tier_index;
-                best_coverage = true;
-                break;
-            } else if oldest.is_some() && newest.is_some() {
-                // This tier has some data, consider it as fallback
-                selected_tier = tier_index;
+        if !self.registry.contains(handle) {
+            return Err(QueryError::InvalidSeriesHandle {
+                handle: handle_id(handle),
             }
+            .into());
         }
 
-        // If no tier had full coverage and we haven't found any data at all,
-        // just use tier 0 (this handles empty store case)
-        if !best_coverage && schema.tiers.is_empty() {
+        let schema = &self.schemas[handle.schema_index];
+        if schema.tiers.is_empty() {
             return Err(QueryError::InvalidTier {
                 tier: 0,
                 max_tiers: 0,
             }
             .into());
         }
+
+        // Find the best tier based on retention coverage
+        let selected_tier = select_tier(
+            self.rings[handle.schema_index]
+                .iter()
+                .map(|ring| (ring.oldest_timestamp(), ring.newest_timestamp())),
+            start_ns,
+            end_ns,
+        );
 
         // Query the selected tier
         self.query(handle, selected_tier, start_ns, end_ns)
@@ -1125,6 +1398,195 @@ mod tests {
             }
             other => panic!("Expected SchemaMismatch error, got: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_open_existing_takes_schemas_from_the_store() {
+        let temp_dir = tempdir().unwrap();
+        let store_path = temp_dir.path().join("store");
+        let schemas = create_test_schemas();
+        let base = 1_640_000_000_000_000_000u64;
+
+        let handle = {
+            let mut store = Store::open(&store_path, schemas.clone()).unwrap();
+            let handle = store
+                .register("cpu.usage", &[("type".to_string(), "cpu".to_string())])
+                .unwrap();
+            store.record(handle, 85.5, base).unwrap();
+            handle
+        };
+
+        let store = Store::open_existing(&store_path).unwrap();
+        assert_eq!(store.schemas().len(), schemas.len());
+        for (opened, original) in store.schemas().iter().zip(&schemas) {
+            assert_eq!(opened.stable_hash(), original.stable_hash());
+        }
+        assert_eq!(store.handles(), vec![handle]);
+        let points: Vec<_> = store
+            .query(handle, 0, base, base + 1_000_000_000)
+            .unwrap()
+            .collect();
+        assert_eq!(points, vec![(base, 85.5)]);
+    }
+
+    #[test]
+    fn test_open_existing_does_not_create_a_store() {
+        let temp_dir = tempdir().unwrap();
+        let store_path = temp_dir.path().join("missing");
+
+        let result = Store::open_existing(&store_path);
+        assert!(matches!(
+            result.unwrap_err(),
+            crate::error::RondoError::Store(StoreError::DirectoryAccess { .. })
+        ));
+        assert!(!store_path.exists());
+    }
+
+    #[test]
+    fn test_open_existing_refuses_a_slab_of_another_schema() {
+        let temp_dir = tempdir().unwrap();
+        let schemas = create_test_schemas();
+        let mut other = schemas.clone();
+        other[0].max_series += 1;
+
+        // Two stores that differ in one schema; move a slab between them.
+        let a = temp_dir.path().join("a");
+        let b = temp_dir.path().join("b");
+        drop(Store::open(&a, schemas).unwrap());
+        drop(Store::open(&b, other).unwrap());
+        let slab = Path::new("schema_0").join("tier_0.slab");
+        fs::copy(b.join(&slab), a.join(&slab)).unwrap();
+
+        let result = Store::open_existing(&a);
+        assert!(matches!(
+            result.unwrap_err(),
+            crate::error::RondoError::Store(StoreError::CorruptedMetadata { .. })
+        ));
+    }
+
+    fn is_writer_active(error: &crate::error::RondoError) -> bool {
+        matches!(
+            error,
+            crate::error::RondoError::Store(StoreError::WriterAlreadyActive { .. })
+        )
+    }
+
+    #[test]
+    fn test_a_second_writer_is_refused_while_the_first_lives() {
+        let temp_dir = tempdir().unwrap();
+        let store_path = temp_dir.path().join("store");
+        let schemas = create_test_schemas();
+        let base = 1_640_000_000_000_000_000u64;
+
+        let mut first = Store::open(&store_path, schemas.clone()).unwrap();
+        let handle = first
+            .register("cpu.usage", &[("type".to_string(), "cpu".to_string())])
+            .unwrap();
+        first.record(handle, 1.0, base).unwrap();
+
+        // Both ways in, with and without schemas.
+        let error = Store::open(&store_path, schemas.clone()).unwrap_err();
+        assert!(is_writer_active(&error), "{error}");
+        let error = Store::open_existing(&store_path).unwrap_err();
+        assert!(is_writer_active(&error), "{error}");
+
+        // The refused writers changed nothing, and the first still works.
+        first.record(handle, 2.0, base + 1_000_000_000).unwrap();
+        assert_eq!(first.query(handle, 0, 1, u64::MAX).unwrap().count(), 2);
+
+        // Readers are never refused.
+        let reader = crate::reader::StoreReader::open(&store_path).unwrap();
+        assert_eq!(reader.query(handle, 0, 1, u64::MAX).unwrap().count(), 2);
+
+        // The lease goes with the writer.
+        drop(first);
+        let again = Store::open_existing(&store_path).unwrap();
+        assert_eq!(again.query(handle, 0, 1, u64::MAX).unwrap().count(), 2);
+        drop(reader);
+    }
+
+    #[test]
+    fn test_open_existing_creates_nothing_in_a_directory_without_a_store() {
+        let temp_dir = tempdir().unwrap();
+        let empty = temp_dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+
+        assert!(Store::open_existing(&empty).is_err());
+        assert_eq!(fs::read_dir(&empty).unwrap().count(), 0, "not even a lock");
+    }
+
+    #[test]
+    fn test_open_finishes_a_store_whose_creation_stopped_half_way() {
+        let temp_dir = tempdir().unwrap();
+        let store_path = temp_dir.path().join("store");
+        let schemas = create_test_schemas();
+
+        // What a writer killed during creation leaves: everything but
+        // meta.json, which is written last. The leftover slab is given a
+        // point, to tell it from the one that replaces it.
+        let at = 1_640_000_000_000_000_000;
+        {
+            let mut first = Store::open(&store_path, schemas.clone()).unwrap();
+            let handle = first
+                .register("cpu.usage", &[("type".to_string(), "cpu".to_string())])
+                .unwrap();
+            first.record(handle, 1.0, at).unwrap();
+        }
+        fs::remove_file(store_path.join(METADATA_FILE)).unwrap();
+        let leftover = store_path.join("schema_0").join("tier_0.slab");
+
+        // Something still has the leftover mapped. That also keeps its
+        // inode in use, so the new file cannot be given the same number.
+        let mapped = crate::slab::SlabView::open(&leftover).unwrap();
+        assert_eq!(mapped.view().newest_timestamp(), Some(at));
+        let inode = |path: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(path).unwrap().ino()
+        };
+        let old_inode = inode(&leftover);
+
+        // Not a store yet, for a reader or for open_existing.
+        assert!(crate::reader::StoreReader::open(&store_path).is_err());
+        assert!(Store::open_existing(&store_path).is_err());
+
+        let mut store = Store::open(&store_path, schemas).unwrap();
+        assert!(store_path.join(METADATA_FILE).exists());
+
+        // The slab was replaced by a new file, not emptied in place: the
+        // old mapping still reads what it read, and the new file is empty.
+        assert_ne!(
+            old_inode,
+            inode(&leftover),
+            "replaced, not truncated in place"
+        );
+        assert_eq!(mapped.view().newest_timestamp(), Some(at));
+        let replaced = crate::slab::SlabView::open(&leftover).unwrap();
+        assert_eq!(replaced.view().newest_timestamp(), None);
+        assert_eq!(store.handles().len(), 0);
+
+        let handle = store
+            .register("cpu.usage", &[("type".to_string(), "cpu".to_string())])
+            .unwrap();
+        store
+            .record(handle, 1.0, 1_640_000_000_000_000_000)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_metadata_is_the_last_file_written() {
+        let temp_dir = tempdir().unwrap();
+        let store_path = temp_dir.path().join("store");
+        drop(Store::open(&store_path, create_test_schemas()).unwrap());
+
+        let modified = |name: &str| {
+            fs::metadata(store_path.join(name))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        assert!(modified(METADATA_FILE) >= modified(SERIES_INDEX_FILE));
+        assert!(modified(METADATA_FILE) >= modified("schema_1/tier_0.slab"));
+        assert!(!store_path.join(format!("{METADATA_FILE}.tmp")).exists());
     }
 
     #[test]

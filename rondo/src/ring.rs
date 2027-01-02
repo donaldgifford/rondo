@@ -21,7 +21,7 @@
 //! - NaN values indicate unwritten or missing data
 
 use crate::error::{QueryError, RecordError, Result};
-use crate::slab::Slab;
+use crate::slab::{Slab, SlabRef, SlotRead};
 
 /// A ring buffer wrapper around a slab that provides time-series semantics.
 ///
@@ -37,8 +37,19 @@ use crate::slab::Slab;
 pub struct RingBuffer {
     /// The underlying memory-mapped slab.
     slab: Slab,
-    /// Whether the ring buffer has wrapped around at least once.
-    has_wrapped: bool,
+    /// Start of the interval retention is decided by: the latest interval
+    /// ever committed, or 0 before any write. A write more than a lap
+    /// before it is refused.
+    newest_interval_start_ns: u64,
+    /// Start of the interval of the row at the cursor, or 0 if there is
+    /// none. A write at or after it becomes the row the cursor names; an
+    /// earlier one fills in an older slot and leaves the cursor where it is.
+    /// The same as `newest_interval_start_ns` except after a recovery that
+    /// emptied the newest row.
+    cursor_interval_start_ns: u64,
+    /// Timestamp of the last write, or 0 before any write. A write with the
+    /// same timestamp knows its slot is already prepared without reading it.
+    prepared_timestamp_ns: u64,
 }
 
 impl RingBuffer {
@@ -55,25 +66,27 @@ impl RingBuffer {
     /// use rondo::ring::RingBuffer;
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let slab = Slab::create("data.slab", 0x1234, 3600, 100, 1_000_000_000)?;
+    /// let lease = rondo::lease::WriterLease::acquire(".")?;
+    /// let slab = Slab::create("data.slab", &lease, 0x1234, 3600, 100, 1_000_000_000)?;
     /// let ring = RingBuffer::new(slab);
     /// # Ok(())
     /// # }
     /// ```
     pub fn new(slab: Slab) -> Self {
-        let write_cursor = slab.write_cursor();
+        // Taken from the slab, which is all that is known of a ring that
+        // was written before this process opened it.
+        let interval_ns = slab.interval_ns();
+        let view = slab.view();
+        let newest_interval_start_ns = view.retention_newest() / interval_ns * interval_ns;
+        let cursor_interval_start_ns =
+            view.read_timestamp(view.cursor()) / interval_ns * interval_ns;
 
-        // Detect if wrapping has occurred by checking if the slot after cursor has data
-        let has_wrapped = if write_cursor == 0 {
-            // If cursor is at 0, check if slot 1 has data (would indicate we wrapped)
-            slab.slot_count() > 1 && slab.read_timestamp(1) != 0
-        } else {
-            // If cursor > 0, check if the slot after cursor has data
-            let next_slot = (write_cursor + 1) % slab.slot_count();
-            slab.read_timestamp(next_slot) != 0
-        };
-
-        Self { slab, has_wrapped }
+        Self {
+            slab,
+            newest_interval_start_ns,
+            cursor_interval_start_ns,
+            prepared_timestamp_ns: 0,
+        }
     }
 
     /// Returns the underlying slab.
@@ -91,21 +104,108 @@ impl RingBuffer {
         self.slab
     }
 
-    /// Computes the slot index for a given timestamp.
+    /// Whether a write at `timestamp_ns` would be accepted as far as the
+    /// ring's retention goes, without writing anything.
     ///
-    /// # Arguments
+    /// [`RingBuffer::write`] and [`RingBuffer::write_batch`] make this same
+    /// check. It is public so that a caller about to write to several rings
+    /// can ask all of them first, and write to none if one refuses.
     ///
-    /// * `timestamp_ns` - Timestamp in nanoseconds
+    /// # Errors
     ///
-    /// # Returns
+    /// Returns [`RecordError::Expired`] if the timestamp's interval is older
+    /// than the ring keeps.
+    #[inline]
+    pub fn check_write(&self, timestamp_ns: u64) -> Result<()> {
+        let (_, interval_start_ns) = self.locate(timestamp_ns);
+        self.check_retained(timestamp_ns, interval_start_ns)
+    }
+
+    /// Refuses a timestamp from before the oldest interval the ring keeps.
     ///
-    /// The slot index within the ring buffer.
+    /// Its slot holds a newer row, possibly the newest. Writing it there
+    /// would replace that row with an older one, and the cursor would no
+    /// longer name the row with the latest interval, which is what readers
+    /// and a reopened ring go by.
+    #[inline]
+    fn check_retained(&self, timestamp_ns: u64, interval_start_ns: u64) -> Result<()> {
+        if interval_start_ns >= self.newest_interval_start_ns {
+            return Ok(());
+        }
+        let behind = (self.newest_interval_start_ns - interval_start_ns) / self.slab.interval_ns();
+        if behind < u64::from(self.slab.slot_count()) {
+            return Ok(());
+        }
+        Err(RecordError::Expired {
+            timestamp: timestamp_ns,
+            newest_interval_start: self.newest_interval_start_ns,
+            slot_count: self.slab.slot_count(),
+        }
+        .into())
+    }
+
+    /// Computes the slot for a timestamp, and the start of its interval.
     #[inline]
     #[allow(clippy::cast_possible_truncation)] // Result is bounded by slot_count (u32)
-    fn compute_slot(&self, timestamp_ns: u64) -> u32 {
+    fn locate(&self, timestamp_ns: u64) -> (u32, u64) {
         let interval_ns = self.slab.interval_ns();
-        let slot_count = self.slab.slot_count();
-        ((timestamp_ns / interval_ns) % slot_count as u64) as u32
+        let interval_index = timestamp_ns / interval_ns;
+        let slot_index = (interval_index % u64::from(self.slab.slot_count())) as u32;
+        (slot_index, interval_index * interval_ns)
+    }
+
+    /// Refuses a column the slab does not have.
+    #[inline]
+    fn check_column(&self, series_column: u32) -> Result<()> {
+        let max_series = self.slab.max_series();
+        if series_column < max_series {
+            Ok(())
+        } else {
+            Err(RecordError::InvalidColumn {
+                column: series_column,
+                max_series,
+            }
+            .into())
+        }
+    }
+
+    /// How many columns of a slot have to be reset before a write at
+    /// `timestamp_ns`, in the interval that starts at `interval_start_ns`.
+    /// Zero if none.
+    ///
+    /// A slot is reused once per lap of the ring. If it still holds another
+    /// interval's data, every series column is reset first; otherwise a series
+    /// that is not written this lap would be read back with the value it had
+    /// one lap earlier, under the new timestamp.
+    ///
+    /// The cost is one store per column, once per interval. A write with the
+    /// timestamp of the write before it, which is how a set of series is
+    /// recorded, pays one compare.
+    #[inline]
+    fn stale_columns(&mut self, slot_index: u32, timestamp_ns: u64, interval_start_ns: u64) -> u32 {
+        if timestamp_ns == self.prepared_timestamp_ns {
+            return 0;
+        }
+        self.prepared_timestamp_ns = timestamp_ns;
+
+        let existing = self.slab.read_timestamp(slot_index);
+        // Never written, or already holding this interval.
+        if existing == 0 || existing.wrapping_sub(interval_start_ns) < self.slab.interval_ns() {
+            return 0;
+        }
+
+        // Columns are handed out from 0 as series are registered. A slab
+        // driven without a registry reports no series, so clear them all.
+        // The count is only ever stored after it was checked against this
+        // slab (Slab::set_series_directory); the bound here is for a file
+        // that something else wrote to.
+        let max_series = self.slab.max_series();
+        let registered = self.slab.series_count();
+        if registered == 0 || registered > max_series {
+            max_series
+        } else {
+            registered
+        }
     }
 
     /// Writes a value for a specific series at the given timestamp.
@@ -130,7 +230,8 @@ impl RingBuffer {
     /// # use rondo::ring::RingBuffer;
     /// # use rondo::slab::Slab;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let slab = Slab::create("test.slab", 0x1234, 100, 10, 1_000_000_000)?;
+    /// # let lease = rondo::lease::WriterLease::acquire(".")?;
+    /// # let slab = Slab::create("test.slab", &lease, 0x1234, 100, 10, 1_000_000_000)?;
     /// let mut ring = RingBuffer::new(slab);
     ///
     /// // Write CPU usage at timestamp 1000000000ns (series column 0)
@@ -155,22 +256,32 @@ impl RingBuffer {
             .into());
         }
 
-        let slot_index = self.compute_slot(timestamp_ns);
-        let current_cursor = self.slab.write_cursor();
+        self.check_column(series_column)?;
 
-        // Check for wraparound: if new slot is less than cursor, we've wrapped
-        if slot_index < current_cursor && !self.has_wrapped {
-            self.has_wrapped = true;
+        let (slot_index, interval_start_ns) = self.locate(timestamp_ns);
+        self.check_retained(timestamp_ns, interval_start_ns)?;
+        // The cursor names the row with the latest interval, not the one
+        // written last.
+        let newest = interval_start_ns >= self.cursor_interval_start_ns;
+        let stale = self.stale_columns(slot_index, timestamp_ns, interval_start_ns);
+
+        // Everything that can be refused has been. From here to the commit a
+        // reader in another process sees none of it.
+        let mut slot = self.slab.begin_write(slot_index)?;
+        if stale != 0 {
+            slot.clear(stale);
         }
-
-        // Write timestamp and value
-        self.slab.write_timestamp(slot_index, timestamp_ns);
-        self.slab.write_value(slot_index, series_column, value);
-
-        // Update cursor if this is the newest write
-        // The cursor should point to the slot with the highest timestamp
-        if self.has_wrapped || slot_index >= current_cursor {
-            self.slab.set_write_cursor(slot_index);
+        slot.set_timestamp(timestamp_ns);
+        slot.set_value(series_column, value);
+        if newest {
+            slot.make_newest();
+        }
+        slot.commit();
+        if newest {
+            self.cursor_interval_start_ns = interval_start_ns;
+            if interval_start_ns > self.newest_interval_start_ns {
+                self.newest_interval_start_ns = interval_start_ns;
+            }
         }
 
         Ok(())
@@ -196,7 +307,8 @@ impl RingBuffer {
     /// # use rondo::ring::RingBuffer;
     /// # use rondo::slab::Slab;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let slab = Slab::create("test.slab", 0x1234, 100, 10, 1_000_000_000)?;
+    /// # let lease = rondo::lease::WriterLease::acquire(".")?;
+    /// # let slab = Slab::create("test.slab", &lease, 0x1234, 100, 10, 1_000_000_000)?;
     /// let mut ring = RingBuffer::new(slab);
     ///
     /// // Write CPU, memory, and disk usage all at once
@@ -225,25 +337,35 @@ impl RingBuffer {
             }
         }
 
-        let slot_index = self.compute_slot(timestamp_ns);
-        let current_cursor = self.slab.write_cursor();
-
-        // Check for wraparound
-        if slot_index < current_cursor && !self.has_wrapped {
-            self.has_wrapped = true;
+        // The whole batch is checked before any of it is written.
+        for &(series_column, _) in entries {
+            self.check_column(series_column)?;
         }
 
-        // Write timestamp once
-        self.slab.write_timestamp(slot_index, timestamp_ns);
+        let (slot_index, interval_start_ns) = self.locate(timestamp_ns);
+        self.check_retained(timestamp_ns, interval_start_ns)?;
+        let newest = interval_start_ns >= self.cursor_interval_start_ns;
+        let stale = self.stale_columns(slot_index, timestamp_ns, interval_start_ns);
 
-        // Write all values
+        // The whole batch was checked above. From here to the commit a
+        // reader in another process sees none of it.
+        let mut slot = self.slab.begin_write(slot_index)?;
+        if stale != 0 {
+            slot.clear(stale);
+        }
+        slot.set_timestamp(timestamp_ns);
         for &(series_column, value) in entries {
-            self.slab.write_value(slot_index, series_column, value);
+            slot.set_value(series_column, value);
         }
-
-        // Update cursor
-        if self.has_wrapped || slot_index >= current_cursor {
-            self.slab.set_write_cursor(slot_index);
+        if newest {
+            slot.make_newest();
+        }
+        slot.commit();
+        if newest {
+            self.cursor_interval_start_ns = interval_start_ns;
+            if interval_start_ns > self.newest_interval_start_ns {
+                self.newest_interval_start_ns = interval_start_ns;
+            }
         }
 
         Ok(())
@@ -270,7 +392,8 @@ impl RingBuffer {
     /// # use rondo::ring::RingBuffer;
     /// # use rondo::slab::Slab;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let slab = Slab::create("test.slab", 0x1234, 100, 10, 1_000_000_000)?;
+    /// # let lease = rondo::lease::WriterLease::acquire(".")?;
+    /// # let slab = Slab::create("test.slab", &lease, 0x1234, 100, 10, 1_000_000_000)?;
     /// let ring = RingBuffer::new(slab);
     ///
     /// // Read CPU usage from 1 second to 10 seconds
@@ -289,6 +412,15 @@ impl RingBuffer {
             .into());
         }
 
+        let max_series = self.slab.max_series();
+        if series_column >= max_series {
+            return Err(QueryError::InvalidColumn {
+                column: series_column,
+                max_series,
+            }
+            .into());
+        }
+
         Ok(RingIterator::new(self, series_column, start_ns, end_ns))
     }
 
@@ -300,35 +432,9 @@ impl RingBuffer {
     ///
     /// The oldest timestamp, or `None` if the buffer is empty.
     pub fn oldest_timestamp(&self) -> Option<u64> {
-        if self.is_empty() {
-            return None;
-        }
-
-        let cursor = self.slab.write_cursor();
-        let slot_count = self.slab.slot_count();
-
-        if self.has_wrapped {
-            // When wrapped, oldest data is after the cursor. Scan forward
-            // from cursor+1 to find the first non-zero timestamp (slots may
-            // be uninitialized if the buffer hasn't been fully filled).
-            for offset in 1..=slot_count {
-                let slot = (cursor + offset) % slot_count;
-                let timestamp = self.slab.read_timestamp(slot);
-                if timestamp != 0 {
-                    return Some(timestamp);
-                }
-            }
-            None
-        } else {
-            // When not wrapped, find the first non-zero timestamp
-            for slot in 0..slot_count {
-                let timestamp = self.slab.read_timestamp(slot);
-                if timestamp != 0 {
-                    return Some(timestamp);
-                }
-            }
-            None
-        }
+        // From the slot after the newest row, going round: oldest first,
+        // whether or not the ring has wrapped and however sparse it is.
+        self.slab.view().oldest_timestamp()
     }
 
     /// Returns the timestamp of the newest data in the ring buffer.
@@ -341,13 +447,7 @@ impl RingBuffer {
             return None;
         }
 
-        let cursor = self.slab.write_cursor();
-        let timestamp = self.slab.read_timestamp(cursor);
-        if timestamp != 0 {
-            Some(timestamp)
-        } else {
-            None
-        }
+        self.slab.view().newest_timestamp()
     }
 
     /// Returns whether the ring buffer is empty.
@@ -356,42 +456,34 @@ impl RingBuffer {
     ///
     /// `true` if no writes have been performed yet.
     pub fn is_empty(&self) -> bool {
-        let cursor = self.slab.write_cursor();
-        self.slab.read_timestamp(cursor) == 0
+        self.slab.view().is_empty()
     }
 
     /// Returns whether the ring buffer has wrapped around.
     ///
     /// # Returns
     ///
-    /// `true` if the write cursor has gone past slot_count at least once.
+    /// `true` if a retained row sits in a slot after the newest one's. Read
+    /// from the slab each time, so it is the same before and after a
+    /// reopen.
     pub fn has_wrapped(&self) -> bool {
-        self.has_wrapped
+        self.slab.view().has_wrapped()
     }
 
-    /// Returns the number of slots that contain valid data.
+    /// Returns the number of slots that hold a retained row.
     ///
     /// # Returns
     ///
-    /// The count of slots with non-zero timestamps.
+    /// The count of slots whose row is within one lap of the newest. Slots
+    /// that were never written, or not since an earlier lap, do not count.
     pub fn slots_used(&self) -> u32 {
-        if self.is_empty() {
-            return 0;
-        }
-
-        if self.has_wrapped {
-            // When wrapped, all slots should be used
-            self.slab.slot_count()
-        } else {
-            // When not wrapped, count slots with non-zero timestamps
-            let mut count = 0;
-            for slot in 0..self.slab.slot_count() {
-                if self.slab.read_timestamp(slot) != 0 {
-                    count += 1;
-                }
-            }
-            count
-        }
+        let view = self.slab.view();
+        let newest = view.retention_newest();
+        let used = (0..view.slot_count())
+            .filter(|&slot| view.is_retained(view.read_timestamp(slot), newest))
+            .count();
+        // At most slot_count, which is a u32.
+        u32::try_from(used).unwrap_or(u32::MAX)
     }
 }
 
@@ -401,67 +493,128 @@ impl RingBuffer {
 /// chronological order (oldest to newest). It skips slots with NaN values.
 #[derive(Debug)]
 pub struct RingIterator<'a> {
-    ring: &'a RingBuffer,
+    slab: SlabRef<'a>,
     series_column: u32,
     start_ns: u64,
     end_ns: u64,
     current_slot: u32,
     slots_remaining: u32,
+    /// Whether another process may be writing while this iterates.
+    live: bool,
+    /// The newest row's timestamp when the iterator was made. Decides which
+    /// rows are retained when nothing else can write (`live` is false).
+    newest_ns: u64,
+    contended: u32,
 }
 
 impl<'a> RingIterator<'a> {
-    /// Creates a new ring iterator.
+    /// Creates an iterator for the process that owns the ring.
     fn new(ring: &'a RingBuffer, series_column: u32, start_ns: u64, end_ns: u64) -> Self {
-        if ring.is_empty() {
-            return Self {
-                ring,
-                series_column,
-                start_ns,
-                end_ns,
-                current_slot: 0,
-                slots_remaining: 0,
-            };
-        }
+        let slab = ring.slab.view();
+        let newest_ns = slab.retention_newest();
 
-        let (start_slot, slot_count) = if ring.has_wrapped {
-            // When wrapped, we need to start from the oldest slot
-            let cursor = ring.slab.write_cursor();
-            let oldest_slot = (cursor + 1) % ring.slab.slot_count();
-            (oldest_slot, ring.slab.slot_count())
+        // Every slot, starting after the one the newest interval belongs in. For the rows of one
+        // lap that is oldest first, with or without wrapping and with any
+        // gaps. What a slot holds is decided row by row in `next`: nothing is
+        // concluded from the slots around it.
+        let (current_slot, slots_remaining) = if newest_ns == 0 {
+            (0, 0)
         } else {
-            // When not wrapped, start from slot 0
-            let cursor = ring.slab.write_cursor();
-            (0, cursor + 1)
+            (slab.slot_after(slab.slot_of(newest_ns)), slab.slot_count())
         };
 
         Self {
-            ring,
+            slab,
             series_column,
             start_ns,
             end_ns,
-            current_slot: start_slot,
-            slots_remaining: slot_count,
+            current_slot,
+            slots_remaining,
+            live: false,
+            newest_ns,
+            contended: 0,
         }
+    }
+
+    /// Creates an iterator over a slab that another process may be writing.
+    ///
+    /// Nothing is assumed from an earlier look at the slab: every slot is
+    /// visited, starting after the newest, which is chronological whether or
+    /// not the ring has wrapped. Each slot is read with
+    /// [`SlabRef::read_slot`], so a timestamp is never paired with a value
+    /// from another write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::InvalidColumn`] if the slab has no such column.
+    pub fn live(slab: SlabRef<'a>, series_column: u32, start_ns: u64, end_ns: u64) -> Result<Self> {
+        let max_series = slab.max_series();
+        if series_column >= max_series {
+            return Err(QueryError::InvalidColumn {
+                column: series_column,
+                max_series,
+            }
+            .into());
+        }
+
+        Ok(Self {
+            slab,
+            series_column,
+            start_ns,
+            end_ns,
+            // Where the oldest row is as this is made. The writer may have
+            // moved on by the time the slots are read: see
+            // `StoreReader::query` on the order of a live result.
+            current_slot: slab.slot_after(slab.slot_of(slab.retention_newest())),
+            slots_remaining: slab.slot_count(),
+            live: true,
+            newest_ns: 0,
+            contended: 0,
+        })
+    }
+
+    /// How many slots were left out so far because the writer kept changing
+    /// them while they were read. Always zero for the ring's own process.
+    #[must_use]
+    pub fn contended(&self) -> u32 {
+        self.contended
     }
 }
 
-impl<'a> Iterator for RingIterator<'a> {
+impl Iterator for RingIterator<'_> {
     type Item = (u64, f64);
 
     fn next(&mut self) -> Option<Self::Item> {
         while self.slots_remaining > 0 {
-            let timestamp = self.ring.slab.read_timestamp(self.current_slot);
-            let value = self
-                .ring
-                .slab
-                .read_value(self.current_slot, self.series_column);
-
-            // Move to next slot
-            self.current_slot = (self.current_slot + 1) % self.ring.slab.slot_count();
+            let slot = self.current_slot;
+            self.current_slot = self.slab.slot_after(slot);
             self.slots_remaining -= 1;
 
+            let (timestamp, value) = if self.live {
+                // The writer may move the newest row while this iterates, so
+                // whether a row is retained is decided together with
+                // reading it.
+                match self.slab.read_retained_slot(slot, self.series_column) {
+                    SlotRead::Value(timestamp, value) => (timestamp, value),
+                    SlotRead::Contended => {
+                        self.contended += 1;
+                        continue;
+                    }
+                }
+            } else {
+                let timestamp = self.slab.read_timestamp(slot);
+                if !self.slab.is_retained(timestamp, self.newest_ns) {
+                    continue;
+                }
+                (timestamp, self.slab.read_value(slot, self.series_column))
+            };
+
             // Check if timestamp is within range and value is valid
-            if timestamp >= self.start_ns && timestamp < self.end_ns && !value.is_nan() {
+            if timestamp != 0
+                && timestamp >= self.start_ns
+                && timestamp < self.end_ns
+                && !value.is_nan()
+            {
                 return Some((timestamp, value));
             }
         }
@@ -478,8 +631,14 @@ mod tests {
     fn create_test_ring(slot_count: u32, interval_ns: u64) -> RingBuffer {
         let temp_dir = tempdir().unwrap();
         let slab_path = temp_dir.path().join("test.slab");
-        let slab =
-            Slab::create(slab_path, 0x1234567890abcdef, slot_count, 10, interval_ns).unwrap();
+        let slab = crate::slab::testing::create(
+            slab_path,
+            0x1234567890abcdef,
+            slot_count,
+            10,
+            interval_ns,
+        )
+        .unwrap();
         RingBuffer::new(slab)
     }
 
@@ -513,12 +672,12 @@ mod tests {
         let ring = create_test_ring(10, 1_000_000_000);
 
         // 1 second interval, so timestamp 0 -> slot 0, timestamp 1s -> slot 1, etc.
-        assert_eq!(ring.compute_slot(0), 0);
-        assert_eq!(ring.compute_slot(1_000_000_000), 1);
-        assert_eq!(ring.compute_slot(2_000_000_000), 2);
-        assert_eq!(ring.compute_slot(9_000_000_000), 9);
-        assert_eq!(ring.compute_slot(10_000_000_000), 0); // wraps around
-        assert_eq!(ring.compute_slot(11_000_000_000), 1);
+        assert_eq!(ring.locate(0).0, 0);
+        assert_eq!(ring.locate(1_000_000_000).0, 1);
+        assert_eq!(ring.locate(2_000_000_000).0, 2);
+        assert_eq!(ring.locate(9_000_000_000).0, 9);
+        assert_eq!(ring.locate(10_000_000_000).0, 0); // wraps around
+        assert_eq!(ring.locate(11_000_000_000).0, 1);
     }
 
     #[test]
@@ -545,7 +704,7 @@ mod tests {
         ring.write_batch(entries, 1_000_000_000).unwrap();
 
         // Check that all series were written at the same slot
-        let slot = ring.compute_slot(1_000_000_000);
+        let slot = ring.locate(1_000_000_000).0;
         assert_eq!(ring.slab.read_timestamp(slot), 1_000_000_000);
         assert_eq!(ring.slab.read_value(slot, 0), 10.0);
         assert_eq!(ring.slab.read_value(slot, 1), 20.0);
@@ -720,13 +879,79 @@ mod tests {
     }
 
     #[test]
+    fn test_reused_slot_drops_last_laps_values() {
+        // 10 slots of 1s. Series 1 is written on the first lap only.
+        let mut ring = create_test_ring(10, 1_000_000_000);
+        let base = 1_000_000_000_000u64;
+        for i in 0..10u64 {
+            ring.write(0, 1.0, base + i * 1_000_000_000).unwrap();
+            ring.write(1, 111.0, base + i * 1_000_000_000).unwrap();
+        }
+        for i in 10..15u64 {
+            ring.write(0, 2.0, base + i * 1_000_000_000).unwrap();
+        }
+
+        let lap2 = (base + 10_000_000_000, base + 20_000_000_000);
+        let stale: Vec<_> = ring.read(1, lap2.0, lap2.1).unwrap().collect();
+        assert!(
+            stale.is_empty(),
+            "series 1 was not written on lap 2: {stale:?}"
+        );
+        assert_eq!(ring.read(0, lap2.0, lap2.1).unwrap().count(), 5);
+        // The part of lap 1 that has not been overwritten is still there.
+        assert_eq!(ring.read(1, base, lap2.0).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn test_reused_slot_keeps_values_of_the_same_interval() {
+        // Two series written one after the other in the same interval, on a
+        // reused slot: the second write must not clear the first.
+        let mut ring = create_test_ring(10, 1_000_000_000);
+        let base = 1_000_000_000_000u64;
+        ring.write(0, 1.0, base).unwrap();
+        let next_lap = base + 10_000_000_000;
+        ring.write(0, 2.0, next_lap).unwrap();
+        ring.write(1, 3.0, next_lap + 500_000_000).unwrap();
+
+        let end = next_lap + 1_000_000_000;
+        assert_eq!(
+            ring.read(0, next_lap, end)
+                .unwrap()
+                .map(|(_, v)| v)
+                .collect::<Vec<_>>(),
+            [2.0]
+        );
+        assert_eq!(
+            ring.read(1, next_lap, end)
+                .unwrap()
+                .map(|(_, v)| v)
+                .collect::<Vec<_>>(),
+            [3.0]
+        );
+    }
+
+    #[test]
+    fn test_batch_on_reused_slot_drops_last_laps_values() {
+        let mut ring = create_test_ring(10, 1_000_000_000);
+        let base = 1_000_000_000_000u64;
+        ring.write_batch(&[(0, 1.0), (1, 111.0)], base).unwrap();
+        let next_lap = base + 10_000_000_000;
+        ring.write_batch(&[(0, 2.0)], next_lap).unwrap();
+
+        let end = next_lap + 1_000_000_000;
+        assert_eq!(ring.read(1, next_lap, end).unwrap().count(), 0);
+        assert_eq!(ring.read(0, next_lap, end).unwrap().count(), 1);
+    }
+
+    #[test]
     fn test_state_persistence() {
         let temp_dir = tempdir().unwrap();
         let slab_path = temp_dir.path().join("persist.slab");
 
         // Create ring buffer and write some data
         {
-            let slab = Slab::create(&slab_path, 0x1234, 10, 5, 1_000_000_000).unwrap();
+            let slab =
+                crate::slab::testing::create(&slab_path, 0x1234, 10, 5, 1_000_000_000).unwrap();
             let mut ring = RingBuffer::new(slab);
 
             ring.write(0, 10.0, 1_000_000_000).unwrap();
@@ -735,7 +960,7 @@ mod tests {
 
         // Reopen and verify data
         {
-            let slab = Slab::open(&slab_path).unwrap();
+            let slab = crate::slab::testing::open(&slab_path).unwrap();
             let ring = RingBuffer::new(slab);
 
             let data: Vec<_> = ring.read(0, 0, 10_000_000_000).unwrap().collect();
@@ -753,7 +978,8 @@ mod tests {
 
         // Create ring buffer and cause wraparound
         {
-            let slab = Slab::create(&slab_path, 0x1234, 3, 5, 1_000_000_000).unwrap();
+            let slab =
+                crate::slab::testing::create(&slab_path, 0x1234, 3, 5, 1_000_000_000).unwrap();
             let mut ring = RingBuffer::new(slab);
 
             ring.write(0, 10.0, 1_000_000_000).unwrap(); // slot 1
@@ -766,7 +992,7 @@ mod tests {
 
         // Reopen and verify wrap detection works
         {
-            let slab = Slab::open(&slab_path).unwrap();
+            let slab = crate::slab::testing::open(&slab_path).unwrap();
             let ring = RingBuffer::new(slab);
 
             assert!(ring.has_wrapped());

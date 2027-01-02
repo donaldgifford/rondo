@@ -91,6 +91,17 @@ impl<'a> QueryResult<'a> {
         }
     }
 
+    /// How many points were left out so far because the writer kept changing
+    /// their slots while they were read.
+    ///
+    /// Only a [`StoreReader`](crate::reader::StoreReader) query, running
+    /// while another process writes, can count any. It grows as the result
+    /// is iterated; read it afterwards.
+    #[must_use]
+    pub fn contended(&self) -> u32 {
+        self.iterator.contended()
+    }
+
     /// Returns the tier index that was used for this query.
     ///
     /// # Examples
@@ -251,6 +262,30 @@ pub fn analyze_coverage(
             (false, true)
         }
     }
+}
+
+/// Picks the tier for an automatic query.
+///
+/// `tiers` holds each tier's oldest and newest timestamp, highest resolution
+/// first. The first tier that covers the whole range wins; failing that, the
+/// last tier that holds any data; failing that, tier 0.
+#[must_use]
+pub fn select_tier(
+    tiers: impl IntoIterator<Item = (Option<u64>, Option<u64>)>,
+    start_ns: u64,
+    end_ns: u64,
+) -> usize {
+    let mut selected = 0;
+    for (tier_index, (oldest, newest)) in tiers.into_iter().enumerate() {
+        let (fully_covered, _) = analyze_coverage(oldest, newest, start_ns, end_ns);
+        if fully_covered {
+            return tier_index;
+        }
+        if oldest.is_some() && newest.is_some() {
+            selected = tier_index;
+        }
+    }
+    selected
 }
 
 #[cfg(test)]

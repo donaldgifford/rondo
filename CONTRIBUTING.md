@@ -23,6 +23,14 @@ There are two, and they are separate:
   `rust-version.workspace = true`. CI builds with exactly that version on
   every pull request, and `just msrv` does the same locally.
 
+A third toolchain exists for one job. [Miri](https://github.com/rust-lang/miri)
+ships only with nightly, so `just miri` installs the nightly named by
+`miri_toolchain` in the `justfile` and runs the slab's access code under it
+(`rondo/src/pure_buffer.rs`). Nothing is built or released with that
+toolchain, and it changes neither of the two above. Run `just miri` after
+changing `rondo/src/slab.rs` or `rondo/src/ring.rs`; CI runs it on every
+pull request. It is not part of `just ci`, which needs no nightly.
+
 naos embeds rondo and checks its own minimum, so rondo's must stay at or
 below naos's: raise naos first, then rondo, in its own commit and with a
 minor-version bump. The workspace uses resolver 3, so `cargo update` prefers
