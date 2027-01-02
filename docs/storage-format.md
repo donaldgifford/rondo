@@ -135,11 +135,19 @@ This is about a process that stops. It says nothing about power loss or a kernel
 
 The file is mapped shared. A reader maps it read-only, so a store can be read by a process that has no permission to write it.
 
-- A reader loads each field with a volatile read of an aligned `u32` or `u64` through a raw pointer, and orders its loads against the sequence with memory fences. It does not use atomic types: those need memory that may be written. It never forms a Rust reference into the mapping, and never copies the header as a whole.
-- The writer stores through atomic integers of the same width at the same address, on its read-write mapping.
+- Every access to a field that can change is an atomic access of the field's own width, at its own aligned address, on both sides. That is what makes a load overlapping a store defined in Rust, whether the two are in different processes or in two threads of one process with two mappings of the file.
+- A reader's loads are relaxed atomic loads. Atomic operations on read-only memory are undefined in general; a relaxed load of at most 8 bytes is the documented exception, on a fixed list of architectures. A reader orders its loads against the sequence with acquire fences, and does not make its atomics with `from_ptr`, which requires writable memory.
+- The writer stores through atomic integers on its read-write mapping.
+- Nothing forms any other kind of Rust reference into a mapping, and nothing copies the header as a whole. Mappings are `memmap2::MmapRaw`, which gives out pointers only.
 - The fixed fields (`slot_count`, `max_series`, `interval_ns`, the schema hash) are read once and kept. The fields that change (`write_cursor`, `series_count`) are loaded each time and compared with the fixed ones before they are used as an index.
 
-This needs a 64-bit target with 64-bit atomic integers; the crate does not compile for anything else. It has been run on x86-64 and, in CI, on 64-bit ARM. The reader and the writer have to be on the same machine.
+| Architecture | Status |
+|--------------|--------|
+| `x86_64`, `aarch64` | Supported and tested in CI. In the optimized code a reader's loads are single `mov` and `ldr` instructions |
+| `loongarch64`, `mips64`, `mips64r6`, `powerpc64`, `riscv64`, `sparc64`, `s390x` | Compile, under the same documented guarantee. Not tested |
+| Anything else | Does not compile. There is no fallback mode |
+
+Rust's rules are about the threads of one program, so a reader in another process is not something they describe. Both sides do exactly what would be defined between threads, which Miri checks for a writer thread and a reader thread on the same bytes. The reader and the writer have to be on the same machine.
 
 A slab never changes size. The writer creates it with its final size, with `O_EXCL`, and writes the magic bytes last, so a file that is only partly made is not taken for a slab. Nothing in rondo truncates or replaces a slab that exists. A reader's mapping relies on that: if another program truncates the file, a load past its new end is a `SIGBUS`, which rondo cannot catch.
 

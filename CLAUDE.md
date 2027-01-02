@@ -63,7 +63,7 @@ The storage engine is built around these core abstractions (see `docs/MVP.md` fo
 
 - One writer per store, enforced by a lock on `.rondo.lock` (`lease.rs`, `WriterLease`) taken before anything in the directory is opened or created; no locking on the hot path. `Slab::create` and `Slab::open` take the lease
 - Readers in other processes are kept consistent by the slab's write sequence (`write_seq`, a seqlock): every change to a slot goes through the `SlotWriter` that `Slab::begin_write` returns, and is published by `commit`. A new write path must do the same, and must check its whole request before it calls `begin_write`
-- A reader's mapping is read-only: load from it with `load_u32`/`load_u64` (volatile), never through an atomic type or a reference. Only the writer uses atomics (`docs/storage-format.md`, "How the bytes are accessed")
+- Every access to a shared slab field is an atomic access of the field's own width. A reader's mapping is read-only: load from it with `load_u32`/`load_u64` (relaxed atomic loads, the one atomic operation documented as valid on read-only memory), never with `from_ptr`, a store, a non-relaxed ordering, a plain or volatile read, or any other reference. Only the writer stores (`docs/storage-format.md`, "How the bytes are accessed")
 - Every index that reaches a slab (slot, column, series ID, cursor, count) is checked in release builds inside the safe API; `debug_assert!` alone is not a bounds check
 - A change to slab access code gets a test in `rondo/src/pure_buffer.rs`, which is what `just miri` runs
 - A change to the write path gets a row in "Write-path floor" in `docs/benchmarks.md`

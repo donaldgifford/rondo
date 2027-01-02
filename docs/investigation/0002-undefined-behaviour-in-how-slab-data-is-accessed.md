@@ -27,6 +27,7 @@ created: 2026-12-31
   - [6. The second undefined behaviour: memory another process changes](#6-the-second-undefined-behaviour-memory-another-process-changes)
   - [7. What was done first](#7-what-was-done-first)
   - [8. Atomics on a read-only mapping: a third one, introduced by the fix](#8-atomics-on-a-read-only-mapping-a-third-one-introduced-by-the-fix)
+  - [9. Volatile loads were not the answer either](#9-volatile-loads-were-not-the-answer-either)
 - [Conclusion](#conclusion)
 - [Recommendation](#recommendation)
   - [The slab format version](#the-slab-format-version)
@@ -384,6 +385,74 @@ paragraph above.
 **Another machine.** The test suite runs on a native 64-bit ARM runner in
 CI, debug and release, including the writer-against-reader race test.
 
+### 9. Volatile loads were not the answer either
+
+A second review pointed at what finding 8 left out. Rust counts a volatile
+access as non-atomic where threads are concerned, and a writer thread and a
+reader thread in one process, each with its own mapping of the file, are
+threads. The stress test in `integration_reader.rs` is exactly that. So
+finding 8's reader was a data race in the one arrangement the language does
+describe, and its "no form the language blesses" was too quick: for the
+in-process case there is one.
+
+The standard library documents it (`std::sync::atomic`, "Atomic accesses
+to read-only memory"). Atomic operations on read-only memory are undefined
+in general, with one exception: a `Relaxed` load of at most 8 bytes on
+`x86_64`, `aarch64` and seven other 64-bit architectures, and 4 bytes on
+the 32-bit ones. For an acquire load it says to do a relaxed load followed
+by an acquire fence. And a data race needs at least one non-atomic access.
+
+| Access | Finding 8 | Now |
+| ------ | --------- | --- |
+| Any field, reader | `ptr::read_volatile` | `Relaxed` atomic load of the same width |
+| How the reader gets its atomic | n/a | a pointer cast to `&AtomicU64` for the one load; not `from_ptr`, which requires writable memory |
+| Ordering, reader | acquire fences | acquire fences, as that section prescribes |
+| Any field, writer | atomic store | unchanged |
+| Mapping type | `Mmap` / `MmapMut` | `MmapRaw`, both sides |
+| Unsupported architecture | compile error unless 64-bit with 64-bit atomics | compile error unless on the documented list |
+
+With every access atomic and of one width per field, a writer and a reader
+in one process are defined behaviour, and the write sequence is the seqlock
+Boehm gives for this memory model: relaxed store of the odd value, release
+fence, relaxed data stores, release store of the even value; on the other
+side a relaxed load, acquire fence, relaxed data loads, acquire fence,
+relaxed load.
+
+`MmapRaw` was looked at for what it is: ownership of a mapping. It hands out
+raw pointers only, so nobody can borrow the mapped bytes as a `&[u8]` by
+accident, and the writer's pointer no longer needs `&mut`. It does nothing
+for synchronization.
+
+Evidence:
+
+- **Miri, two threads.** `pure_buffer.rs` now has a writer thread and a
+  reader thread on the same bytes. It passes. With the volatile load put
+  back, Miri stops with "Data race detected between (1) atomic store ...
+  and (2) non-atomic read", which is the review's point.
+- **The compiled code.** `SlabRef::read_slot`, release build, Rust 1.101.
+  The loop body on each machine:
+
+  ```text
+  x86_64                          aarch64
+  movq 40(%rax), %r11             ldr x16, [x9, #40]
+  movq (%r8,%rdx,8), %r9          dmb ishld
+  movq (%rcx,%rdx,8), %r10        ldr x14, [x10, w1, uxtw #3]
+  movq 40(%rax), %rbx             ldr x15, [x12, w1, uxtw #3]
+  testb $1, %r11b                 dmb ishld
+  cmpq %rbx, %r11                 ldr x17, [x9, #40]
+  ```
+
+  Four loads, each a single instruction that cannot write; no exclusive
+  load, no compare-and-swap. On x86_64 the fences cost no instruction. On
+  aarch64 each is a `dmb ishld`.
+- **Two processes and two threads**, both kept: `integration_process.rs`
+  and the stress test.
+
+Across processes the language still says nothing, and cannot. What has
+changed is that both sides now perform exactly the accesses that are
+defined between threads, so the argument no longer leans on "volatile" and
+on nothing going wrong.
+
 <!--docz:findings:end-->
 
 <!--docz:conclusion:start-->
@@ -404,7 +473,10 @@ The writer then stores through atomics. A reader in another process loads
 with volatile reads of the same width and relies on the write sequence,
 because its mapping is read-only and an atomic may not be made of memory
 that cannot be written (finding 8, a third undefined behaviour that the
-first version of the fix introduced). That is done on this branch, at no
+first version of the fix introduced). Volatile loads turned out to be a
+fourth, between threads of one process; the reader now uses relaxed atomic
+loads, the one atomic operation documented as valid on read-only memory
+(finding 9). That is done on this branch, at no
 measurable cost to the write path.
 
 <!--docz:conclusion:end-->
@@ -480,7 +552,7 @@ So there is one layout and one code path:
 
 1. Version 2 pads the directory. Every slab is aligned.
 2. Timestamps and values are stored through `AtomicU64` by the writer and
-   loaded with `ptr::read_volatile` by a reader (finding 8).
+   loaded with relaxed atomic loads by a reader (findings 8 and 9).
 3. A slab of any other version is refused on open, by the writer and by a
    reader, with an error that says the store has to be created again.
    There is no upgrade and no migration.
@@ -509,6 +581,8 @@ it has to be marked as one, so that the changelog says it.
 - [Rust Reference, "Behavior considered undefined"](https://doc.rust-lang.org/reference/behavior-considered-undefined.html)
 - [`AtomicU64::from_ptr`, Safety](https://doc.rust-lang.org/std/sync/atomic/struct.AtomicU64.html#method.from_ptr)
 - [`std::ptr::read_volatile`](https://doc.rust-lang.org/std/ptr/fn.read_volatile.html)
+- [`std::sync::atomic`, "Atomic accesses to read-only memory"](https://doc.rust-lang.org/std/sync/atomic/index.html#atomic-accesses-to-read-only-memory)
+- [Boehm, "Can seqlocks get along with programming language memory models?"](https://doi.org/10.1145/2247684.2247688)
 - [Miri](https://github.com/rust-lang/miri)
 - [`memmap2::Mmap`, Safety](https://docs.rs/memmap2/latest/memmap2/struct.Mmap.html#safety)
 

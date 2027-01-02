@@ -187,6 +187,60 @@ fn a_ring_of_one_slot_holds_the_newest_row() {
     assert_eq!(ring.newest_timestamp(), Some(at));
 }
 
+/// A writer thread and a reader thread on the same bytes, with nothing
+/// between them but the slab's own protocol. Under Miri this is the check
+/// that no access is a data race: every load and store is atomic, so the
+/// threads may overlap freely. It also runs the write sequence under Miri's
+/// weak-memory emulation.
+#[test]
+fn a_reader_thread_and_a_writer_thread_share_the_bytes_without_a_data_race() {
+    let writes: u32 = if cfg!(miri) { 300 } else { 200_000 };
+    let mut ring = RingBuffer::new(Slab::memory_create(shape(4, 3)).unwrap());
+    // SAFETY: The ring, and with it the slab, outlives the scope below.
+    let view = unsafe { ring.slab().detached_view() };
+    let done = std::sync::atomic::AtomicBool::new(false);
+
+    let (checked, wrong) = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let (mut checked, mut wrong) = (0u64, 0u64);
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                for slot in 0..4 {
+                    for column in 0..3 {
+                        let SlotRead::Value(timestamp, value) = view.read_slot(slot, column) else {
+                            continue;
+                        };
+                        if timestamp == 0 {
+                            continue;
+                        }
+                        // Every column of a row holds the row's own number.
+                        let row = u32::try_from((timestamp - BASE) / SECOND).unwrap();
+                        checked += 1;
+                        if value.to_bits() != f64::from(row).to_bits() {
+                            wrong += 1;
+                        }
+                    }
+                }
+                let _ = view.newest_timestamp();
+                let _ = view.series_count();
+            }
+            (checked, wrong)
+        });
+
+        for row in 0..writes {
+            let value = f64::from(row);
+            ring.write_batch(
+                &[(0, value), (1, value), (2, value)],
+                BASE + u64::from(row) * SECOND,
+            )
+            .unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        reader.join().unwrap()
+    });
+
+    assert_eq!(wrong, 0, "of {checked} points read");
+}
+
 /// Rows in slots 0, 1 and 2 of ten; four columns.
 fn three_rows() -> Slab {
     let mut slab = Slab::memory_create(shape(10, 4)).unwrap();

@@ -230,6 +230,11 @@ fn race_reader_against_writer(batches: u32) -> (u64, u64, u64) {
     })
 }
 
+// The writer and the reader here are two threads of this process, each with
+// its own mapping of the files. That is a supported arrangement: every access
+// to a shared field is atomic on both sides, so the threads may overlap. The
+// same contract is checked under Miri in `rondo/src/pure_buffer.rs`, and
+// between real processes in `integration_process.rs`.
 #[test]
 fn reader_never_pairs_a_timestamp_with_another_writes_value() {
     let (checked, wrong, _contended) = race_reader_against_writer(300_000);

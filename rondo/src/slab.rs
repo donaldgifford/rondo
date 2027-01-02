@@ -16,37 +16,85 @@
 //!
 //! # How the bytes are accessed
 //!
-//! The same bytes are mapped by a writer and by readers in other processes,
-//! and change under the readers. Three rules follow, and every access in this
-//! module keeps them.
+//! The same bytes are mapped by a writer and by any number of readers, in
+//! other processes or in the writer's own (a second mapping of the file in
+//! another thread), and they change under the readers. Every access in this
+//! module keeps the following contract.
 //!
-//! **No references into a mapping.** Nothing here makes a `&T` or `&[T]` that
-//! points at mapped bytes which can change. Values are copied out through raw
-//! pointers.
+//! **Every access to a shared field is an atomic access of the field's own
+//! width.** The fields are the header's `u32`s and `u64`s, the `u32`
+//! directory entries, and the `u64` timestamps and values. Each is only ever
+//! loaded or stored whole, at its own aligned address, as an `AtomicU32` or
+//! an `AtomicU64`. Rust defines a data race as conflicting unsynchronized
+//! accesses of which at least one is not atomic, and forbids atomic accesses
+//! that partly overlap. With every access atomic and of one width per field,
+//! neither can happen, whichever threads or mappings the accesses come
+//! through. (Until this was so, a reader used volatile loads, which Rust
+//! counts as non-atomic: a writer thread and a reader thread in one process
+//! were then a data race.)
 //!
-//! **A reader only loads, with plain volatile loads.** A reader's mapping is
-//! read-only (`PROT_READ`), so that it needs no write permission on the
-//! file. `AtomicU64::from_ptr` cannot be used on it: that function requires
-//! memory valid for writes. Every load on the read side is therefore
-//! [`ptr::read_volatile`] of an aligned `u32` or `u64` through a raw pointer
-//! ([`SlabRef`]). A volatile load is exactly one load of that width, is never
-//! invented, repeated or merged by the compiler, and never writes. Ordering
-//! against the writer comes from [`fence`], not from the load.
+//! **A reader's loads are `Relaxed`.** A reader maps the file read-only
+//! (`PROT_READ`), so that it needs no write permission. Atomic operations on
+//! read-only memory are undefined in general, with one documented exception
+//! (`std::sync::atomic`, "Atomic accesses to read-only memory"): a `Relaxed`
+//! load of at most 8 bytes, on the architectures listed there. Those are the
+//! only operations a reader's loads (`load_u32`, `load_u64`) perform, and this module
+//! refuses to compile for an architecture that is not on that list. Where a
+//! reader needs an acquire load, it does what that section prescribes: a
+//! relaxed load followed by an acquire [`fence`].
 //!
-//! **A writer stores through atomics.** The writer's mapping is read-write, so
-//! `from_ptr` is valid there. Every field a reader may load while it changes
-//! (write sequence, cursor, series count, timestamps, values) is stored with
-//! an atomic store of the same width as the reader's load.
+//! **A reader's atomics are not made with `from_ptr`.** `AtomicU64::from_ptr`
+//! requires memory valid for writes. The loads take `&AtomicU64` from a raw
+//! pointer cast instead. A shared reference to an atomic needs memory that is
+//! aligned and readable for its lifetime, which here is one load; it asserts
+//! nothing about the value staying the same, and nothing about the memory
+//! being writable.
 //!
-//! What this relies on, beyond the language: an aligned load of 4 or 8 bytes
-//! racing with an aligned store of the same width returns either the old or
-//! the new value, never a mix. That holds on 64-bit targets with native
-//! 64-bit atomics, and this module refuses to compile anywhere else. Rust's
-//! rules describe the threads of one program and say nothing about memory
-//! another process changes; the volatile load is the language's mechanism for
-//! memory that changes outside the program's control, and the write sequence
-//! (see [`SlabRef::read_slot`]) is what decides whether a loaded value is
-//! used.
+//! **A writer stores through atomics on a read-write mapping**, made with
+//! `from_ptr`, which is valid there.
+//!
+//! **No other references into a mapping.** Nothing here makes a `&u64`,
+//! `&[u8]` or `&SlabHeader` that points at mapped bytes. The mappings are
+//! `memmap2::MmapRaw`, which hands out raw pointers only and cannot be
+//! borrowed as a slice. That type decides who owns a mapping and how long it
+//! lives; it has no part in synchronization, which is all of the above.
+//!
+//! ## Ordering
+//!
+//! The write sequence is a seqlock, in the form Boehm gives for the C++
+//! memory model ("Can seqlocks get along with programming language memory
+//! models?", 2012), which Rust's atomics follow:
+//!
+//! ```text
+//! writer                                 reader
+//! seq.store(odd, Relaxed)                s0 = seq.load(Relaxed)
+//! fence(Release)                         fence(Acquire)
+//! data.store(.., Relaxed) ...            data.load(Relaxed) ...
+//! seq.store(even, Release)               fence(Acquire)
+//!                                        s1 = seq.load(Relaxed)
+//! ```
+//!
+//! If `s0 == s1` and it is even, every data load came between two complete
+//! writes: a data store the reader could have seen comes after an odd store
+//! that the reader's second load would then have seen too.
+//!
+//! ## Targets
+//!
+//! | Architecture | Status |
+//! | ------------ | ------ |
+//! | `x86_64`, `aarch64` | Supported. Tested in CI; the loads were checked in the optimized code to be single `mov`/`ldr` instructions that do not write |
+//! | `loongarch64`, `mips64`, `mips64r6`, `powerpc64`, `riscv64`, `sparc64`, `s390x` | Compiles, on the strength of the same documented guarantee. Not tested |
+//! | anything else | Compile error. There is no fallback |
+//!
+//! ## Other processes
+//!
+//! Rust's rules describe the threads of one program. Two processes are not
+//! that, so nothing in the language reference covers a reader in one process
+//! and a writer in another. What can be said is that both sides perform
+//! exactly the accesses that would be defined if they were threads, and that
+//! an aligned load racing an aligned store of the same width returns the old
+//! or the new value on every supported architecture. The write sequence then
+//! decides whether a loaded value is used.
 //!
 //! # What a reader's mapping needs from the file
 //!
@@ -56,22 +104,37 @@
 //! is mapped ends the reading process with `SIGBUS`; nothing in a process can
 //! prevent that.
 
-// The access rules above need an aligned 8-byte load to be a single load.
-#[cfg(not(all(target_pointer_width = "64", target_has_atomic = "64")))]
+// The architectures on which a Relaxed atomic load of 8 bytes is documented
+// to work on read-only memory (std::sync::atomic, "Atomic accesses to
+// read-only memory"). A reader's mapping is read-only, so there is no sound
+// way to read a slab anywhere else.
+#[cfg(not(all(
+    target_has_atomic = "64",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "loongarch64",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "powerpc64",
+        target_arch = "riscv64",
+        target_arch = "sparc64",
+        target_arch = "s390x",
+    )
+)))]
 compile_error!(
-    "rondo's slab format needs a 64-bit target with native 64-bit atomics \
-     (see the module documentation of rondo::slab)"
+    "rondo's slab format needs an architecture on which a relaxed 8-byte atomic load is \
+     valid on read-only memory (see the module documentation of rondo::slab)"
 );
 
 use std::fs::OpenOptions;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-use memmap2::{Mmap, MmapMut};
+use memmap2::MmapRaw;
 
 use crate::error::{Result, SlabIoError};
 use crate::lease::WriterLease;
@@ -143,30 +206,39 @@ const NO_PENDING_SLOT: u32 = u32::MAX;
 /// system, after it has been asked for the space.
 pub const MAX_SLAB_BYTES: u64 = 1 << 40;
 
-/// Loads a `u32` from a mapping that another process may be writing.
+/// Loads a `u32` that a writer may be storing, from a mapping that may be
+/// read-only.
 ///
 /// # Safety
 ///
-/// `base` must be the start of a live mapping that is readable for at least
-/// `offset + 4` bytes, and `base + offset` must be 4-byte aligned.
+/// `base` must be the start of live memory that is readable for at least
+/// `offset + 4` bytes, and `base + offset` must be 4-byte aligned. Every
+/// other access to those four bytes, in any thread or process, must be an
+/// atomic access to the same four bytes.
 #[inline]
 unsafe fn load_u32(base: *const u8, offset: usize) -> u32 {
-    // SAFETY: The caller guarantees a readable, aligned u32 at the address.
-    // A volatile load does not write, so a read-only mapping is enough.
-    unsafe { ptr::read_volatile(base.add(offset).cast::<u32>()) }
+    // SAFETY: The caller guarantees a readable, aligned u32 at the address,
+    // which is all a shared reference to an atomic requires. The memory may
+    // be mapped read-only, so the reference is not made with `from_ptr`, and
+    // the only operation on it is a Relaxed load of 4 bytes, which is
+    // documented not to write on every architecture this module compiles
+    // for. The reference lives for this one load.
+    unsafe { (*base.add(offset).cast::<AtomicU32>()).load(Ordering::Relaxed) }
 }
 
-/// Loads a `u64` from a mapping that another process may be writing.
+/// Loads a `u64` that a writer may be storing, from a mapping that may be
+/// read-only.
 ///
 /// # Safety
 ///
-/// `base` must be the start of a live mapping that is readable for at least
-/// `offset + 8` bytes, and `base + offset` must be 8-byte aligned.
+/// `base` must be the start of live memory that is readable for at least
+/// `offset + 8` bytes, and `base + offset` must be 8-byte aligned. Every
+/// other access to those eight bytes, in any thread or process, must be an
+/// atomic access to the same eight bytes.
 #[inline]
 unsafe fn load_u64(base: *const u8, offset: usize) -> u64 {
-    // SAFETY: The caller guarantees a readable, aligned u64 at the address.
-    // A volatile load does not write, so a read-only mapping is enough.
-    unsafe { ptr::read_volatile(base.add(offset).cast::<u64>()) }
+    // SAFETY: As in load_u32, for a Relaxed load of 8 bytes.
+    unsafe { (*base.add(offset).cast::<AtomicU64>()).load(Ordering::Relaxed) }
 }
 
 /// The fixed shape of a slab, written once when it is created.
@@ -421,8 +493,8 @@ pub enum SlotRead {
 ///
 /// Everything that reads a slab goes through this, whether the mapping is the
 /// writer's own ([`Slab::view`]) or a read-only one in another process
-/// ([`SlabView::view`]). It only ever loads, with volatile loads through raw
-/// pointers, and hands out no reference to mapped bytes. See the
+/// ([`SlabView::view`]). It only ever loads, with relaxed atomic loads, and
+/// hands out no reference to mapped bytes. See the
 /// [module documentation](self) for why.
 #[derive(Debug, Clone, Copy)]
 pub struct SlabRef<'a> {
@@ -435,8 +507,8 @@ pub struct SlabRef<'a> {
 // SAFETY: A SlabRef is a borrowed, load-only view. Its lifetime keeps the
 // mapping alive. It never stores, so any number of threads may load through
 // copies of it at once. Stores by this process's own writer need `&mut Slab`,
-// which the borrow excludes; stores by another process are what the volatile
-// loads and the write sequence are for.
+// which the borrow excludes; stores through another mapping, in this process
+// or another, are atomic, as every load here is.
 unsafe impl Send for SlabRef<'_> {}
 // SAFETY: As for Send: every method takes `&self` and only loads.
 unsafe impl Sync for SlabRef<'_> {}
@@ -716,7 +788,7 @@ impl SlabRef<'_> {
 /// anything.
 #[derive(Debug)]
 pub struct SlabView {
-    mmap: Mmap,
+    mmap: MmapRaw,
     geometry: Geometry,
     layout: SlabLayout,
     path: String,
@@ -743,18 +815,16 @@ impl SlabView {
                     source: e,
                 })?;
 
-        // SAFETY: The file is open for reading. Another process may change it
-        // while it is mapped. That is sound here because nothing takes a
-        // reference to the mapped bytes: the `Mmap` is kept only to own the
-        // mapping, and every load goes through `SlabRef`'s raw-pointer
-        // volatile loads.
-        let mmap = unsafe {
-            Mmap::map(&file).map_err(|e| SlabIoError::ReadFailed {
+        // A writer may change the file while it is mapped. The mapping is
+        // kept only to own the pages: `MmapRaw` gives out no slice, and every
+        // load goes through `SlabRef`'s atomic loads.
+        let mmap = memmap2::MmapOptions::new()
+            .map_raw_read_only(&file)
+            .map_err(|e| SlabIoError::ReadFailed {
                 path: path_str.clone(),
                 offset: 0,
                 source: e,
-            })?
-        };
+            })?;
 
         // SAFETY: The pointer and length are those of the live mapping.
         let (geometry, layout) = unsafe { check_mapping(mmap.as_ptr(), mmap.len(), &path_str)? };
@@ -817,13 +887,16 @@ pub struct Slab {
 #[derive(Debug)]
 enum Backing {
     /// A file mapped read-write. Every slab outside this crate's own tests.
-    File(MmapMut),
+    File(MmapRaw),
     /// Plain memory holding the same bytes a file would. For tests that run
     /// the access code under an interpreter that checks every load and
-    /// store, which cannot map files. `u64` elements give it the 8-byte
-    /// alignment a page-aligned mapping has.
+    /// store, which cannot map files. 8-byte elements give it the alignment
+    /// a page-aligned mapping has, and atomic ones make it memory that may
+    /// be changed through a shared borrow, as a mapping is.
+    /// Held through an `Arc` and only ever borrowed shared: a unique borrow
+    /// of the bytes would itself be a write in the eyes of the interpreter.
     #[cfg(test)]
-    Memory(Vec<u64>),
+    Memory(Arc<[AtomicU64]>),
 }
 
 impl Backing {
@@ -841,7 +914,7 @@ impl Backing {
         match self {
             Self::File(mmap) => mmap.as_mut_ptr(),
             #[cfg(test)]
-            Self::Memory(words) => words.as_mut_ptr().cast(),
+            Self::Memory(words) => words.as_ptr().cast_mut().cast(),
         }
     }
 
@@ -929,10 +1002,10 @@ impl Slab {
         file.set_len(layout.file_size as u64)
             .map_err(write_failed)?;
 
-        // SAFETY: The file was just created by this call with the size the
-        // layout needs. No other process can have a valid view of it yet: its
-        // magic bytes are still zero.
-        let mmap = unsafe { MmapMut::map_mut(&file).map_err(write_failed)? };
+        // The file was just created by this call with the size the layout
+        // needs. Nothing else can have a valid view of it yet: its magic
+        // bytes are still zero.
+        let mmap = MmapRaw::map_raw(&file).map_err(write_failed)?;
 
         let mut slab = Self {
             mmap: Backing::File(mmap),
@@ -1069,9 +1142,9 @@ impl Slab {
             .open(path)
             .map_err(read_failed)?;
 
-        // SAFETY: The file is open read-write. Readers in other processes may
-        // have it mapped; nothing here takes a reference to the mapped bytes.
-        let mmap = unsafe { MmapMut::map_mut(&file).map_err(read_failed)? };
+        // Readers may have the file mapped; nothing here takes a reference
+        // to the mapped bytes.
+        let mmap = MmapRaw::map_raw(&file).map_err(read_failed)?;
 
         // SAFETY: The pointer and length are those of the live mapping.
         let (geometry, layout) = unsafe { check_mapping(mmap.as_ptr(), mmap.len(), &path_str)? };
@@ -1482,7 +1555,11 @@ impl Slab {
         })?;
         assert!(layout.file_size.is_multiple_of(8));
         let mut slab = Self {
-            mmap: Backing::Memory(vec![0; layout.file_size / 8]),
+            mmap: Backing::Memory(
+                (0..layout.file_size / 8)
+                    .map(|_| AtomicU64::new(0))
+                    .collect(),
+            ),
             geometry,
             layout,
             path,
@@ -1498,8 +1575,9 @@ impl Slab {
     /// `gate` says no.
     pub(crate) fn memory_open(words: Vec<u64>, gate: RecoveryGate<'_>) -> Result<Self> {
         let path = "(memory)".to_string();
-        // SAFETY: The pointer and length are those of the vector, which is
-        // 8-byte aligned and lives, unmoved, in the slab that is returned.
+        let words: Arc<[AtomicU64]> = words.into_iter().map(AtomicU64::new).collect();
+        // SAFETY: The pointer and length are those of the boxed slice, which
+        // is 8-byte aligned and lives, unmoved, in the slab that is returned.
         let (geometry, layout) =
             unsafe { check_mapping(words.as_ptr().cast(), words.len() * 8, &path)? };
         // SAFETY: check_mapping found the header inside the buffer.
@@ -1516,10 +1594,25 @@ impl Slab {
         Ok(slab)
     }
 
+    /// A view that does not borrow the slab, for a test that reads while
+    /// another thread writes: what a second mapping of the same file gives.
+    ///
+    /// # Safety
+    ///
+    /// The slab must outlive every use of the view.
+    pub(crate) unsafe fn detached_view(&self) -> SlabRef<'static> {
+        SlabRef {
+            base: self.mmap.as_ptr(),
+            geometry: self.geometry,
+            layout: self.layout,
+            _mapping: PhantomData,
+        }
+    }
+
     /// A copy of the bytes of a slab made in memory.
     pub(crate) fn memory_words(&self) -> Vec<u64> {
         match &self.mmap {
-            Backing::Memory(words) => words.clone(),
+            Backing::Memory(words) => words.iter().map(|w| w.load(Ordering::Relaxed)).collect(),
             Backing::File(_) => panic!("not a slab in memory"),
         }
     }
