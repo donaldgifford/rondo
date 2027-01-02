@@ -132,7 +132,7 @@ use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, compiler_fence, fence};
 
 use memmap2::MmapRaw;
 
@@ -1109,6 +1109,38 @@ impl Slab {
     /// recovery that is itself interrupted is therefore simply run again by
     /// the next writer to open the slab.
     ///
+    /// # Order of stores
+    ///
+    /// Recovery trusts two things about what a dead writer left: that an
+    /// odd sequence comes with the pending slot of that same write, and that
+    /// an even sequence comes with every store of the last write. Both are
+    /// about the order in which one thread's stores reach memory.
+    ///
+    /// A process is stopped between two instructions, never inside one, and
+    /// every store it executed before that point is in the shared pages:
+    /// they are the kernel's page cache, not the process's, and a store
+    /// buffer is drained in order whatever happens to the thread. So the
+    /// bytes a dead writer leaves are those of a prefix of its stores, in
+    /// the order the machine code has them.
+    ///
+    /// The machine code has them in source order at the two points that
+    /// matter. [`Slab::begin_write`] stores the pending slot, then a
+    /// `compiler_fence`, then the odd sequence. Publishing, by a commit, an
+    /// abandoned write or a recovery, puts a `compiler_fence` before the
+    /// even sequence. Without the fences a compiler could swap relaxed
+    /// stores to different fields; the release fence that follows the odd
+    /// store orders it for readers, not against the store before it.
+    ///
+    /// So at whatever instruction a writer stops:
+    ///
+    /// | Sequence | Pending slot | Slot |
+    /// | -------- | ------------ | ---- |
+    /// | even | this write's or the last one's; not read | as the last complete write left it |
+    /// | odd | this write's | anything from untouched to fully stored |
+    ///
+    /// and the same holds for a recovery that stops, which changes only
+    /// that slot and the cursor before it makes the sequence even.
+    ///
     /// What is lost is the whole interrupted row: the write that was in
     /// progress, and any values already committed to the same slot for the
     /// same interval. Nothing in the file says which of the slot's values
@@ -1153,12 +1185,15 @@ impl Slab {
     ///
     /// For tests that end a process part of the way through a recovery: the
     /// gate is where such a test reports how far it got and waits to be
-    /// killed. A recovery that is stopped leaves the sequence odd, and the
-    /// slab that is returned must not be written to.
+    /// killed. Only built with the `recovery-test-hook` feature, which no
+    /// ordinary build enables.
     ///
     /// # Errors
     ///
-    /// As [`Slab::open`].
+    /// As [`Slab::open`]. A recovery that the gate stops returns
+    /// [`SlabIoError::RecoveryRequired`] and no slab: the file is left with
+    /// its sequence odd and its pending slot as it was.
+    #[cfg(feature = "recovery-test-hook")]
     #[doc(hidden)]
     pub fn open_with_recovery_gate<P: AsRef<Path>>(
         path: P,
@@ -1218,7 +1253,7 @@ impl Slab {
     ///
     /// `gate` is asked before every store. Production passes one that always
     /// says yes; a test passes one that says no at some point, which leaves
-    /// the slab as a process ending there would.
+    /// the bytes as a process ending there would, and is an error.
     fn recover(&mut self, gate: RecoveryGate<'_>) -> Result<()> {
         if self.write_seq & 1 == 0 {
             return Ok(());
@@ -1238,8 +1273,15 @@ impl Slab {
 
         if self.invalidate_slot(pending, gate) && self.rebuild_cursor(gate) && gate() {
             self.publish();
+            return Ok(());
         }
-        Ok(())
+        // Only a test's gate gets here. The slab is not usable: its sequence
+        // is odd. Saying so keeps every caller from handing it out.
+        Err(SlabIoError::RecoveryRequired {
+            path: self.path.clone(),
+            reason: format!("the recovery of slot {pending} was interrupted"),
+        }
+        .into())
     }
 
     /// Makes a slot read as never written: every value NaN, timestamp 0.
@@ -1356,7 +1398,9 @@ impl Slab {
     /// # Errors
     ///
     /// Returns [`SlabIoError::InvalidSlot`] if `slot_index` is not below the
-    /// slot count. Nothing is changed.
+    /// slot count, and [`SlabIoError::RecoveryRequired`] if an earlier write
+    /// was started and never committed or dropped. Nothing is changed in
+    /// either case: the pending slot and the sequence are as they were.
     #[inline]
     pub fn begin_write(&mut self, slot_index: u32) -> Result<SlotWriter<'_>> {
         if slot_index >= self.geometry.slot_count {
@@ -1366,11 +1410,29 @@ impl Slab {
             }
             .into());
         }
-        // An abandoned SlotWriter repairs the slab when it is dropped, so the
-        // sequence is even whenever `&mut self` is free again.
-        debug_assert!(self.write_seq & 1 == 0);
+        // A SlotWriter makes the sequence even again when it is committed or
+        // dropped. Safe code can keep it from being dropped (`mem::forget`),
+        // and then a write is still open: starting another would make the
+        // sequence even with the first one's row half stored, and would
+        // overwrite the record of which slot that is. Refused before
+        // anything is stored.
+        if self.write_seq & 1 != 0 {
+            return Err(SlabIoError::RecoveryRequired {
+                path: self.path.clone(),
+                reason: format!(
+                    "a write to slot {} was started and never finished; the slab has to be \
+                     opened again",
+                    self.view().pending_slot()
+                ),
+            }
+            .into());
+        }
 
         self.store_header_u32(field::PENDING_SLOT, slot_index, Ordering::Relaxed);
+        // The pending slot has to be in memory before the odd sequence is:
+        // see "Order of stores" on `Slab::open`. Both are relaxed stores to
+        // different fields, which a compiler may otherwise swap.
+        compiler_fence(Ordering::SeqCst);
         self.write_seq = self.write_seq.wrapping_add(1);
         self.store_header_u64(field::WRITE_SEQ, self.write_seq, Ordering::Relaxed);
         fence(Ordering::Release);
@@ -1386,6 +1448,9 @@ impl Slab {
     #[inline]
     fn publish(&mut self) {
         debug_assert!(self.write_seq & 1 == 1);
+        // Every store of the change is in memory before the even sequence
+        // is: see "Order of stores" on `Slab::open`.
+        compiler_fence(Ordering::SeqCst);
         self.write_seq = self.write_seq.wrapping_add(1);
         self.store_header_u64(field::WRITE_SEQ, self.write_seq, Ordering::Release);
     }
@@ -1661,6 +1726,29 @@ impl Slab {
         }
     }
 
+    /// The bytes a recovery leaves when `gate` stops it, and whether it
+    /// finished. What a process that dies inside a recovery leaves behind.
+    pub(crate) fn memory_recover(words: Vec<u64>, gate: RecoveryGate<'_>) -> (Vec<u64>, bool) {
+        let path = "(memory)".to_string();
+        let words: Arc<[AtomicU64]> = words.into_iter().map(AtomicU64::new).collect();
+        // SAFETY: As in memory_open.
+        let (geometry, layout) =
+            unsafe { check_mapping(words.as_ptr().cast(), words.len() * 8, &path).unwrap() };
+        // SAFETY: check_mapping found the header inside the buffer.
+        let write_seq = unsafe { load_u64(words.as_ptr().cast(), field::WRITE_SEQ) };
+        let mut slab = Self {
+            mmap: Backing::Memory(words),
+            geometry,
+            layout,
+            path,
+            write_seq,
+            _file: None,
+            _lease: None,
+        };
+        let finished = slab.recover(gate).is_ok();
+        (slab.memory_words(), finished)
+    }
+
     /// A copy of the bytes of a slab made in memory.
     pub(crate) fn memory_words(&self) -> Vec<u64> {
         match &self.mmap {
@@ -1701,6 +1789,11 @@ impl Slab {
 /// read as never written, exactly as recovery does after a process stops
 /// ([`Slab::open`]), and the sequence is made even. A change is never
 /// published half done.
+///
+/// If it is neither committed nor dropped (`mem::forget`), the write stays
+/// open. [`Slab::begin_write`] then refuses every further write with
+/// [`SlabIoError::RecoveryRequired`], and the slab has to be dropped and
+/// opened again, which undoes the open write.
 #[derive(Debug)]
 pub struct SlotWriter<'a> {
     slab: &'a mut Slab,
@@ -2377,11 +2470,19 @@ mod tests {
                 let lease = WriterLease::acquire(temp_dir.path()).unwrap();
                 let mut slab = Slab::open_unrecovered(&path, &lease).unwrap();
                 let mut stores = 0;
-                slab.recover(&mut || {
-                    stores += 1;
-                    stores <= stop_before
-                })
-                .unwrap();
+                let stopped = slab
+                    .recover(&mut || {
+                        stores += 1;
+                        stores <= stop_before
+                    })
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        stopped,
+                        crate::error::RondoError::SlabIo(SlabIoError::RecoveryRequired { .. })
+                    ),
+                    "{stopped}"
+                );
                 assert_eq!(stores, stop_before + 1);
             }
             let view = SlabView::open(&path).unwrap();
@@ -2799,6 +2900,57 @@ mod tests {
         assert_eq!(
             view.view().read_slot(7, 0),
             SlotRead::Value(8_000_000_000, 70.0)
+        );
+    }
+
+    #[test]
+    fn test_a_forgotten_write_stops_the_slab_and_is_undone_on_reopen() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("forgotten.slab");
+        let mut slab = three_rows(&path);
+        let before = snapshot(&path);
+
+        // Half a row in slot 7, and then the guard is leaked: no commit, no
+        // drop. Safe code can do this.
+        let mut slot = slab.begin_write(7).unwrap();
+        slot.set_timestamp(8_000_000_000);
+        slot.set_value(0, 70.0);
+        std::mem::forget(slot);
+        let open = snapshot(&path);
+        assert_eq!(open[field::WRITE_SEQ] & 1, 1);
+
+        // Every further write is refused, to slot 7 or any other, and
+        // nothing is stored by the refusal: the sequence stays odd and the
+        // pending slot still says 7.
+        for slot_index in [7, 3, 0] {
+            let error = slab.begin_write(slot_index).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    crate::error::RondoError::SlabIo(SlabIoError::RecoveryRequired { .. })
+                ),
+                "slot {slot_index}: {error}"
+            );
+            assert_eq!(snapshot(&path), open, "slot {slot_index}");
+        }
+        assert!(slab.begin_write(10).is_err());
+        assert_eq!(slab.view().pending_slot(), 7);
+        assert_eq!(slab.view().read_slot(0, 0), SlotRead::Contended);
+
+        // Opening it again undoes that row and no other.
+        drop(slab);
+        let mut slab = testing::open(&path).unwrap();
+        let mut after = snapshot(&path);
+        assert_eq!(after[field::WRITE_SEQ] & 1, 0);
+        after[field::WRITE_SEQ..field::PENDING_SLOT + 4]
+            .copy_from_slice(&before[field::WRITE_SEQ..field::PENDING_SLOT + 4]);
+        assert_eq!(after, before);
+
+        // And it writes again.
+        write_row(&mut slab, 7, 8_000_000_000, &[(0, 7.0)]);
+        assert_eq!(
+            slab.view().read_slot(7, 0),
+            SlotRead::Value(8_000_000_000, 7.0)
         );
     }
 

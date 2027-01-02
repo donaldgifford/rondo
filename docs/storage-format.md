@@ -93,6 +93,10 @@ Every change to a slot is made like this, in this order:
 
 A write that is given up inside the process (an error or a panic between steps 3 and 5) sets the slot's timestamp to 0 and its values to NaN, puts the cursor on the newest row that is left, and then does step 5. The row is lost; no part of it is published.
 
+A write is not begun while another is open. If the sequence is already odd (the guard of an earlier write was leaked, which safe code can do), the new write is refused with `SlabIoError::RecoveryRequired` before step 2, in release builds as in debug ones. The pending slot and the sequence stay as they were, and the slab has to be opened again, which recovers it.
+
+The stores of steps 2 and 3 reach memory in that order, and every store of step 4 before the store of step 5. A compiler barrier sits between steps 2 and 3 and before step 5, because relaxed stores to different fields may otherwise be swapped. A process stops between instructions and leaves every store it had executed, so what a dead writer leaves is always a prefix of this list.
+
 ### What a reader does
 
 A reader is a different process with the file mapped read-only. For each point it:
@@ -124,7 +128,7 @@ If the writer's process ends inside a write, `write_seq` stays odd. Readers keep
 3. The cursor is set to the slot with the newest timestamp left, or to 0 if none is left.
 4. `write_seq` is made even.
 
-Steps 2 and 3 give the same result however often they run, and `pending_slot` and the odd sequence are untouched until step 4. A recovery that is itself interrupted is simply run again by the next writer.
+Steps 2 and 3 give the same result however often they run, and `pending_slot` and the odd sequence are untouched until step 4. A recovery that is itself interrupted is simply run again by the next writer. A recovery that does not finish never yields a slab that can be written to.
 
 What is lost is the whole row in that slot: the write that was open, and anything committed earlier to the same slot for the same interval, because nothing in the file says which of its values were which. No other slot changes.
 

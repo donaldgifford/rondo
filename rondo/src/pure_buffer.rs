@@ -323,18 +323,97 @@ fn recovery_undoes_the_pending_slot_wherever_it_is_stopped() {
                 stores += 1;
                 stores <= stop_at
             };
-            let partial = Slab::memory_open(interrupted.clone(), &mut gate).unwrap();
-            if partial.view().write_seq() & 1 == 0 {
-                assert_eq!(partial.memory_words(), expected);
+            let (partial, finished) = Slab::memory_recover(interrupted.clone(), &mut gate);
+            if finished {
+                assert_eq!(partial, expected);
                 break;
             }
             stops += 1;
-            assert_eq!(partial.view().pending_slot(), pending);
-            let again = Slab::memory_open(partial.memory_words(), &mut || true).unwrap();
+            // Still an open write to the same slot, and not a slab that
+            // anything hands out for writing.
+            assert_eq!(partial[5] & 1, 1, "stopped at store {stop_at}");
+            assert!(Slab::memory_open(partial.clone(), &mut gate).is_err());
+            let again = Slab::memory_open(partial, &mut || true).unwrap();
             assert_eq!(again.memory_words(), expected, "stopped at store {stop_at}");
         }
         assert!(stops >= 6, "a timestamp, four values, the cursor: {stops}");
     }
+}
+
+/// A writer that stops after each of its stores in turn: the pending slot,
+/// the odd sequence, the clearing, the timestamp, each value, the cursor.
+/// Whatever it got to, the next open leaves the committed rows as they were
+/// and slot 7 either untouched or empty.
+#[test]
+fn a_write_stopped_at_any_store_is_undone_or_was_never_begun() {
+    let committed = settled(three_rows().memory_words());
+
+    // Stopped after the pending slot was stored and before the sequence was
+    // made odd. Nothing to undo: the sequence is even, and the pending slot
+    // is not looked at.
+    let mut words = three_rows().memory_words();
+    let mut bytes = words[6].to_ne_bytes();
+    bytes[..4].copy_from_slice(&7u32.to_ne_bytes());
+    words[6] = u64::from_ne_bytes(bytes);
+    let opened = Slab::memory_open(words.clone(), &mut || true).unwrap();
+    assert_eq!(opened.memory_words(), words, "nothing was changed");
+    assert_eq!(opened.view().pending_slot(), 7);
+    assert_eq!(opened.write_cursor(), 2);
+
+    // Stopped after 0, 1, 2, ... of the stores that follow the odd sequence.
+    for stores in 0..=7 {
+        let mut slab = three_rows();
+        let mut writer = slab.begin_write(7).unwrap();
+        let steps: [&dyn Fn(&mut crate::slab::SlotWriter<'_>); 7] = [
+            &|w| w.clear(3),
+            &|w| w.set_timestamp(BASE + 7 * SECOND),
+            &|w| w.set_value(0, 70.0),
+            &|w| w.set_value(1, 71.0),
+            &|w| w.set_value(2, 72.0),
+            &|w| w.set_value(3, 73.0),
+            &|w| w.make_newest(),
+        ];
+        for step in &steps[..stores] {
+            step(&mut writer);
+        }
+        std::mem::forget(writer);
+        let stopped = slab.memory_words();
+        assert_eq!(stopped[5] & 1, 1);
+
+        let recovered = Slab::memory_open(stopped, &mut || true).unwrap();
+        assert_eq!(recovered.view().write_seq() & 1, 0);
+        assert_eq!(recovered.write_cursor(), 2, "after {stores} stores");
+        assert_eq!(
+            settled(recovered.memory_words()),
+            committed,
+            "after {stores} stores"
+        );
+    }
+}
+
+#[test]
+fn a_forgotten_write_refuses_the_next_one_without_storing() {
+    let mut slab = three_rows();
+    let open = stopped_in(&mut slab, 7);
+
+    for slot in [7, 0, 9] {
+        let error = slab.begin_write(slot).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RondoError::SlabIo(SlabIoError::RecoveryRequired { .. })
+            ),
+            "{error}"
+        );
+    }
+    assert_eq!(slab.memory_words(), open);
+    assert_eq!(slab.view().pending_slot(), 7);
+
+    // A ring over such a slab refuses to record, and stores nothing.
+    let mut ring = RingBuffer::new(slab);
+    assert!(ring.write(0, 1.0, BASE + 3 * SECOND).is_err());
+    assert!(ring.write_batch(&[(0, 1.0)], BASE + 3 * SECOND).is_err());
+    assert_eq!(ring.slab().memory_words(), open);
 }
 
 #[test]
