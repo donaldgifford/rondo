@@ -245,8 +245,22 @@ impl StoreReader {
 
     /// Queries a series from one tier.
     ///
-    /// Yields `(timestamp, value)` pairs in chronological order, for
-    /// timestamps from `start_ns` (inclusive) to `end_ns` (exclusive).
+    /// Yields `(timestamp, value)` pairs for timestamps from `start_ns`
+    /// (inclusive) to `end_ns` (exclusive).
+    ///
+    /// Each pair is one committed row's timestamp and value. The result as
+    /// a whole is not a snapshot: it is read slot by slot while the writer
+    /// may be writing.
+    ///
+    /// # Order
+    ///
+    /// The pairs are in chronological order if nothing was committed to the
+    /// tier while the result was being read. The slots are gone over
+    /// starting after the newest interval's, as it was when the query was
+    /// made. A writer that commits new intervals meanwhile can put a new
+    /// row in a slot not yet reached, ahead of older rows in the slots that
+    /// follow, so such a result can be out of order. Sort by timestamp if
+    /// the order matters and the writer may be running.
     ///
     /// # Errors
     ///

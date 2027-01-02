@@ -264,7 +264,10 @@ Two causes:
   the slot after the newest row's and keeps the rows of the current lap.
   Judging by the one slot after the cursor also lost rows in the writer's
   own process after a reopen, when that slot was empty in a ring that had
-  gone round.)
+  gone round. And what a ring retains is decided by the
+  largest timestamp ever committed, kept in the slab header, not by the
+  newest row left: a recovery that empties the newest row must not bring
+  back the rows it had let expire.)
 - The series index is loaded once, in `Store::open`. A series registered
   later does not exist for the reader.
 

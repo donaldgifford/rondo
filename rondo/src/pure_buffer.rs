@@ -70,11 +70,14 @@ fn every_cell_of_every_shape_is_stored_and_loaded_in_place() {
                 );
             }
 
-            // Every cell, the last slot and the last column included.
+            // Every cell, the last slot and the last column included. Each
+            // row in the slot its interval belongs in.
+            let lap = u64::from(slot_count) * SECOND;
+            let at = |slot: u32| BASE / lap * lap + u64::from(slot) * SECOND;
             for slot in 0..slot_count {
                 let mut writer = slab.begin_write(slot).unwrap();
                 writer.clear(max_series);
-                writer.set_timestamp(BASE + u64::from(slot));
+                writer.set_timestamp(at(slot));
                 for column in 0..max_series {
                     writer.set_value(column, marker(slot, column));
                 }
@@ -88,21 +91,19 @@ fn every_cell_of_every_shape_is_stored_and_loaded_in_place() {
                 assert_eq!(view.write_seq(), u64::from(slot_count) * 2);
                 view.check_live("(memory)").unwrap();
                 for slot in 0..slot_count {
-                    assert_eq!(view.read_timestamp(slot), BASE + u64::from(slot));
+                    assert_eq!(view.read_timestamp(slot), at(slot));
                     for column in 0..max_series {
                         let expected = marker(slot, column);
                         assert_eq!(view.read_value(slot, column).to_bits(), expected.to_bits());
                         assert_eq!(
                             view.read_slot(slot, column),
-                            SlotRead::Value(BASE + u64::from(slot), expected)
+                            SlotRead::Value(at(slot), expected)
                         );
                     }
                 }
-                assert_eq!(
-                    view.newest_timestamp(),
-                    Some(BASE + u64::from(slot_count) - 1)
-                );
-                assert_eq!(view.oldest_timestamp(), Some(BASE));
+                assert_eq!(view.newest_timestamp(), Some(at(slot_count - 1)));
+                assert_eq!(view.oldest_timestamp(), Some(at(0)));
+                assert_eq!(view.high_water(), at(slot_count - 1));
             };
             check(&slab);
             // The same bytes, taken for a slab again.
@@ -696,4 +697,187 @@ fn a_sparse_ring_reads_what_is_left_after_a_recovery() {
     // The ring that lost its newest row takes interval 12 again.
     ring.write(0, marker(12, 0), BASE + 12 * SECOND).unwrap();
     assert_holds(&ring, &[8, 9, 10, 12], "written again");
+}
+
+/// One lap, intervals 1 to 10, then whatever `then` are.
+fn lap_and(then: &[u32]) -> RingBuffer {
+    let mut ring = RingBuffer::new(Slab::memory_create(shape(10, 2)).unwrap());
+    for i in (1..=10u32).chain(then.iter().copied()) {
+        ring.write(0, marker(i, 0), BASE + u64::from(i) * SECOND)
+            .unwrap();
+    }
+    ring
+}
+
+fn assert_expired(ring: &mut RingBuffer, interval: u32) {
+    let error = ring
+        .write(0, 1.0, BASE + u64::from(interval) * SECOND)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RondoError::Record(crate::error::RecordError::Expired { .. })
+        ),
+        "interval {interval}: {error}"
+    );
+}
+
+/// Word 7 of the header is the retention high-water mark.
+const HIGH_WATER_WORD: usize = 7;
+
+/// Interval 25 was committed and let the lap before it go. A second write to
+/// it stops, and the recovery, stopped before each of its own stores and run
+/// again, empties the row. The lap before stays gone.
+#[test]
+fn expiry_survives_losing_the_row_that_caused_it() {
+    let committed = lap_and(&[25]);
+    assert_holds(&committed, &[25], "committed");
+    assert_eq!(
+        committed.slab().view().high_water(),
+        BASE + 25 * SECOND,
+        "stored with the commit"
+    );
+
+    let mut slab = committed.into_slab();
+    stop_write(&mut slab, 5);
+    let interrupted = slab.memory_words();
+
+    let check = |words: Vec<u64>, what: &str| {
+        let slab = Slab::memory_open(words, &mut || true).unwrap();
+        // Interval 10 is the largest timestamp left in the slab, and the
+        // cursor names it. It is not what retention goes by.
+        assert_eq!(slab.read_timestamp(slab.write_cursor()), BASE + 10 * SECOND);
+        assert_eq!(slab.view().high_water(), BASE + 25 * SECOND, "{what}");
+        assert_eq!(slab.view().retention_newest(), BASE + 25 * SECOND);
+
+        let mut ring = RingBuffer::new(slab);
+        assert_holds(&ring, &[], what);
+        assert!(ring.is_empty() && !ring.has_wrapped(), "{what}");
+        for interval in [10, 15, 1] {
+            assert_expired(&mut ring, interval);
+        }
+        // Late and inside 16..=25: it has a slot, and the cursor moves to
+        // it, being the newest row there is.
+        ring.write(0, marker(20, 0), BASE + 20 * SECOND).unwrap();
+        assert_holds(&ring, &[20], what);
+        assert_expired(&mut ring, 15);
+        ring.write(0, marker(17, 0), BASE + 17 * SECOND).unwrap();
+        assert_holds(&ring, &[17, 20], what);
+
+        // And once more from the bytes.
+        let mut ring = RingBuffer::new(reopen(ring.slab()));
+        assert_holds(&ring, &[17, 20], what);
+        assert_expired(&mut ring, 15);
+        ring.write(0, marker(26, 0), BASE + 26 * SECOND).unwrap();
+        assert_holds(&ring, &[17, 20, 26], what);
+    };
+    check(interrupted.clone(), "recovered");
+
+    // The recovery itself stopped before each of its stores.
+    let mut stops = 0;
+    for stop_at in 0.. {
+        let mut stores = 0;
+        let mut gate = || {
+            stores += 1;
+            stores <= stop_at
+        };
+        let (partial, finished) = Slab::memory_recover(interrupted.clone(), &mut gate);
+        assert_eq!(
+            partial[HIGH_WATER_WORD],
+            BASE + 25 * SECOND,
+            "a recovery does not move the mark"
+        );
+        if finished {
+            break;
+        }
+        stops += 1;
+        check(partial, &format!("recovery stopped at store {stop_at}"));
+    }
+    assert!(stops >= 3, "{stops}");
+}
+
+/// The first write to interval 25 stops, after each of its stores in turn.
+/// It was never committed, so nothing expired: undoing it leaves the lap.
+/// And the one point where it was committed and the mark not yet stored.
+#[test]
+fn a_write_that_was_never_committed_expires_nothing() {
+    let mark_before = lap_and(&[]).slab().view().high_water();
+    assert_eq!(mark_before, BASE + 10 * SECOND);
+
+    for stores in 0..=4 {
+        let mut slab = lap_and(&[]).into_slab();
+        let mut writer = slab.begin_write(5).unwrap();
+        let steps: [&dyn Fn(&mut crate::slab::SlotWriter<'_>); 4] = [
+            &|w| w.clear(2),
+            &|w| w.set_timestamp(BASE + 25 * SECOND),
+            &|w| w.set_value(0, marker(25, 0)),
+            &|w| w.make_newest(),
+        ];
+        for step in &steps[..stores] {
+            step(&mut writer);
+        }
+        std::mem::forget(writer);
+        let stopped = slab.memory_words();
+        assert_eq!(stopped[HIGH_WATER_WORD], mark_before, "not before a commit");
+
+        let mut ring = RingBuffer::new(Slab::memory_open(stopped, &mut || true).unwrap());
+        // Interval 5 was in the slot and is the row lost.
+        assert_holds(&ring, &[1, 2, 3, 4, 6, 7, 8, 9, 10], "undone");
+        assert_eq!(ring.slab().view().high_water(), mark_before);
+        ring.write(0, marker(1, 0), BASE + SECOND).unwrap();
+        ring.write(0, marker(5, 0), BASE + 5 * SECOND).unwrap();
+        assert_holds(&ring, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "written again");
+    }
+
+    // Published, and stopped before the mark was stored: the sequence is
+    // even, the row is there, and the mark is one commit behind.
+    let mut words = lap_and(&[25]).slab().memory_words();
+    assert_eq!(words[HIGH_WATER_WORD], BASE + 25 * SECOND);
+    words[HIGH_WATER_WORD] = mark_before;
+    let slab = Slab::memory_open(words, &mut || true).unwrap();
+    assert_eq!(
+        slab.view().high_water(),
+        BASE + 25 * SECOND,
+        "settled on open"
+    );
+    let mut ring = RingBuffer::new(slab);
+    assert_holds(&ring, &[25], "committed");
+    assert_expired(&mut ring, 10);
+}
+
+/// A slab with a write open whose mark is behind a row that was committed
+/// before that write began. The protocol cannot leave that, and there is no
+/// telling what such a slab had let expire: it is not recovered.
+#[test]
+fn recovery_refuses_a_mark_that_is_behind_a_committed_row() {
+    let mut slab = lap_and(&[25]).into_slab();
+    stop_write(&mut slab, 3);
+    let interrupted = slab.memory_words();
+
+    for mark in [0, BASE + 10 * SECOND, BASE + 25 * SECOND - 1] {
+        let mut words = interrupted.clone();
+        words[HIGH_WATER_WORD] = mark;
+        let mut asked = false;
+        let mut gate = || {
+            asked = true;
+            true
+        };
+        let error = Slab::memory_open(words.clone(), &mut gate).err().unwrap();
+        assert!(
+            matches!(
+                error,
+                RondoError::SlabIo(SlabIoError::RecoveryRequired { .. })
+            ),
+            "{error}"
+        );
+        assert!(!asked, "refused before any store");
+        let (after, finished) = Slab::memory_recover(words.clone(), &mut || true);
+        assert!(!finished);
+        assert_eq!(after, words, "nothing was changed");
+    }
+
+    // With the mark it had, it is recovered: the row in slot 3 is lost,
+    // interval 25 is kept.
+    let ring = RingBuffer::new(Slab::memory_open(interrupted, &mut || true).unwrap());
+    assert_holds(&ring, &[25], "recovered");
 }

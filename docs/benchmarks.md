@@ -146,6 +146,7 @@ iteration, which is the worst case for a write.
 | 2027-01-02 | A write refused while another is open; store order pinned with compiler fences | 9.1 ns | 9.2 ns each | 581 ns |
 | 2027-01-02 | Newest interval kept by the ring; a write older than the lap refused | 9.3 ns | 9.2 ns each | 578 ns |
 | 2027-01-02 | Batch retention checked for every schema first; groups in a `BTreeMap` | 9.0 ns | 9.2 ns each | 357 ns |
+| 2027-01-02 | Retention high-water mark stored after each commit that raises it | 10.6 ns | 9.7 ns each | 355 ns |
 
 Measured on x86_64 Linux 6.18, Rust 1.101, with
 `cargo bench -p rondo --bench record -- --warm-up-time 1 --measurement-time 3`.
@@ -225,3 +226,16 @@ the one that shows: a batch of 30 went from 574 and 583 ns to 354 and
 359 ns, and a batch of 100 from about 1.7 µs to 0.97 and 0.99 µs, because
 a one-key `BTreeMap` does not hash. `record` is not touched: 8.7 and
 9.2 ns, 276 ns for 30 series.
+
+**2027-01-02, the retention mark.** A commit whose timestamp is later than
+any before it stores that timestamp in the slab header after it
+publishes, so that rows which expired stay expired if the newest row is
+later lost to an interrupted write. That is one compare on every commit
+and one more store, to the header's cache line, on every commit that is
+the newest so far. These benchmarks advance the timestamp by one interval
+on every write, so every write pays for the store: it is the worst case.
+`record` went from 8.7 and 9.2 ns to 11.0 and 10.2 ns, and 30 series from
+276 ns to 290 and 292 ns, about 0.5 ns each. A batch stores the mark once
+however many entries it has, and does not show it: 340 and 370 ns for 30.
+A writer that records several series at one timestamp with `record` pays
+for the store on the first of them only.

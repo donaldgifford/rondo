@@ -37,7 +37,8 @@ Each `.slab` file is a fixed-size, memory-mapped file containing a ring buffer o
 | 36     | 4    | `u32`   | series_count  | Number of registered series          |
 | 40     | 8    | `u64`   | write_seq     | Write sequence (see below)           |
 | 48     | 4    | `u32`   | pending_slot  | Slot of the write in progress (see below) |
-| 52     | 12   | `[u8]`  | _reserved     | Zero-filled, reserved for future use |
+| 52     | 4    | `[u8]`  | _reserved     | Zero-filled, reserved for future use |
+| 56     | 8    | `u64`   | high_water    | Largest timestamp ever committed (see "What a tier holds") |
 
 All multi-byte fields are stored in **native endianness** (the file is not portable across architectures, by design — it's ephemeral per-host storage).
 
@@ -117,7 +118,9 @@ The sequence covers the whole slab, not one slot. While a write is open, every s
 
 For **each point**: the timestamp and the value were both in the slot at a moment when no write was open. They are one committed row's timestamp and that row's value for the series, never a timestamp from one write with a value from another, and never part of a row.
 
-Across **a range**: nothing beyond that. The slots are read one after another while the writer carries on, so a result is not a snapshot. It can hold rows committed after the query began, and it can lack rows the writer replaced in the meantime. Points the reader could not read are missing from it; `contended()` says how many, and it is 0 for a result that left nothing out for that reason.
+Across **a range**: nothing beyond that. The slots are read one after another while the writer carries on, so a result is not a snapshot. It can hold rows committed after the query began, and it can lack rows the writer replaced in the meantime.
+
+That includes the **order**. The traversal starts at the slot after the newest interval's, as the query found it, which is oldest first for a slab that does not change. If the writer commits new intervals while the slots are being read, a new row can turn up in a slot the traversal has not reached yet, ahead of older rows in the slots after it, and rows can expire part of the way through. A live result is in ascending time order only if no row was committed during it. A caller that needs the order sorts by timestamp; the points themselves are each still coherent. Points the reader could not read are missing from it; `contended()` says how many, and it is 0 for a result that left nothing out for that reason.
 
 A writer's own queries (`Store::query`) need none of this: the borrow checker keeps a write from overlapping them.
 
@@ -128,15 +131,39 @@ If the writer is paused inside a write, readers report contention until it goes 
 If the writer's process ends inside a write, `write_seq` stays odd. Readers keep reporting contention, for every slot of that slab, until a writer opens the store again. Opening it recovers the slab:
 
 1. `write_seq` is odd, so a write was open. The slot is the one in `pending_slot`. It is not worked out from the cursor: a write goes to the slot its timestamp names, and after a gap in time that is not the slot after the cursor.
-2. That slot's values are set to NaN and its timestamp to 0.
-3. The cursor is set to the slot with the newest timestamp left, or to 0 if none is left.
-4. `write_seq` is made even.
+2. `high_water` is checked against every other slot: none may hold a later timestamp (see below).
+3. That slot's values are set to NaN and its timestamp to 0.
+4. The cursor is set to the slot with the newest timestamp left, or to 0 if none is left. That row may be one that has expired; the cursor only says where the largest timestamp is.
+5. `write_seq` is made even.
 
-Steps 2 and 3 give the same result however often they run, and `pending_slot` and the odd sequence are untouched until step 4. A recovery that is itself interrupted is simply run again by the next writer. A recovery that does not finish never yields a slab that can be written to.
+`high_water` is not changed by a recovery.
+
+Steps 3 and 4 give the same result however often they run, and `pending_slot` and the odd sequence are untouched until step 5. A recovery that is itself interrupted is simply run again by the next writer. A recovery that does not finish never yields a slab that can be written to.
 
 What is lost is the whole row in that slot: the write that was open, and anything committed earlier to the same slot for the same interval, because nothing in the file says which of its values were which. No other slot changes.
 
 If `write_seq` is odd and `pending_slot` does not name a slot of the slab, the slab was not left by this protocol. Opening it fails with `SlabIoError::RecoveryRequired` and the file is left exactly as it was. Readers go on reporting contention.
+
+#### The retention mark across a recovery
+
+The invariant: **`high_water` is never later than a committed timestamp, and whenever a write is open it is at least every timestamp committed before that write began.** The writer keeps it by when it stores the field:
+
+- A commit stores `high_water` after it makes the sequence even, and only if the row's timestamp is later than the field. It is never stored inside a write.
+- Every open for writing, after any recovery and before any write can begin, raises the field to the timestamp of the row at the cursor if it is behind it.
+
+The store is outside the sequence on purpose. Readers take the later of the field and the row at the cursor, and the row is already published when the field is stored, so the store changes nothing a reader computes.
+
+What that gives a recovery, for a ten-slot tier holding intervals 1 to 10 and a write to interval 25:
+
+| The writer stopped | File | After recovery |
+| --- | --- | --- |
+| inside the first write to 25 | odd, `high_water` 10 | The write is undone. Nothing had expired and nothing does: the tier keeps 1 to 10, less the row that was in the slot. |
+| after publishing 25, before storing the field | even, `high_water` 10, row 25 at the cursor | No recovery. 25 is committed and decides retention; the open raises the field to 25. |
+| inside a second write to 25 | odd, `high_water` 25 | The row is lost. The tier still keeps 16 to 25, which is now nothing: 1 to 10 do not come back, a write to 10 is refused, a write to 20 is accepted. |
+
+The three are told apart by the field alone, with no guess about what the pending row used to hold.
+
+If a write is open and some slot other than the pending one holds a timestamp later than `high_water`, the invariant does not hold: the file was written by something else (an earlier build of this format, or not rondo). What it had let expire cannot be established, so it is not recovered: `SlabIoError::RecoveryRequired`, and the file is left as it was. A field that is too late rather than too early cannot be detected, and errs toward keeping less.
 
 This is about a process that stops. It says nothing about power loss or a kernel crash: rondo does not order its writes to disk, and `Slab::sync` is the only point at which it asks for them to be written.
 
@@ -238,7 +265,9 @@ A slot is chosen by the interval, not by the order of writes, so a series that i
 
 ### What a tier holds
 
-A tier holds one lap: the interval of its newest row and the `slot_count - 1` intervals before it. A row is **retained** if its timestamp is not 0 and its interval is one of those. Every reader of a slab, the writer's queries and another process's alike, goes over all `slot_count` slots starting at the slot after the newest row's and returns the retained rows, which come out oldest first. Nothing is concluded from whether one slot is empty, and nothing is remembered from an earlier open: the same bytes give the same rows to a writer, to a reader and to either after a reopen.
+A tier holds one lap: the latest interval that was ever committed to it and the `slot_count - 1` intervals before that. A row is **retained** if its timestamp is not 0 and its interval is one of those. Every reader of a slab, the writer's queries and another process's alike, goes over all `slot_count` slots starting at the slot after the one that latest interval belongs in, and returns the retained rows. On a slab nobody is writing to they come out oldest first.
+
+"The latest interval ever committed" is the later of two things in the file: the `high_water` field and the timestamp of the row at the cursor. Normally they agree. The field exists for the case where they cannot: the newest row was committed, which let older rows expire, and was then lost to an interrupted write (see "A writer that stops"). The field still says what was committed, so the rows it let go stay gone. **Expiry is not undone by losing the row that caused it.** The same mark decides which late writes are accepted. Nothing is concluded from whether one slot is empty, and nothing is remembered from an earlier open: the same bytes give the same rows to a writer, to a reader and to either after a reopen.
 
 Two things follow:
 
@@ -256,11 +285,11 @@ Slots that have never been written contain `0` for the timestamp and `NaN` for t
 
 The `write_cursor` field in the header is the slot of the newest row. It is always less than `slot_count`; a value that is not is refused when the slab is opened, and a reader that finds one later refuses the query. It is used to determine:
 
-- The newest row, and so which rows are retained (see "What a tier holds")
-- The oldest row: the first retained row in the slots after the cursor, going round
+- The newest row, if it is retained
+- Together with `high_water`, which rows are retained (see "What a tier holds")
 - Whether the retained rows wrap round the end of the slab (`has_wrapped`): one of them is in a slot after the cursor
 
-The cursor names the row with the latest interval, not the row written last: a write to an older interval than the newest row does not move it. A writer that opens a slab takes the newest interval from the row at the cursor.
+The cursor names the row with the largest timestamp in the slab, not the row written last: a write to an older interval than that row does not move it. After a recovery that emptied the newest row, the row it names can be one that has expired; the next write at or after that row's interval moves it.
 
 ## Consolidation Cursors
 

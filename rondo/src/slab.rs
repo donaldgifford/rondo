@@ -193,7 +193,11 @@ mod field {
     /// `u32`, mutable: the slot the write in progress is changing. Means
     /// something only while the write sequence is odd.
     pub(super) const PENDING_SLOT: usize = 48;
-    // Bytes 52..64 are reserved and zero.
+    // Bytes 52..56 are reserved and zero.
+    /// `u64`, mutable: the retention high-water mark, the largest timestamp
+    /// ever committed. Stored after the write that raises it is published,
+    /// so it may lag the newest row; it never runs ahead of a commit.
+    pub(super) const HIGH_WATER: usize = 56;
 }
 
 /// Value of the pending slot field in a slab that has never been written.
@@ -642,6 +646,16 @@ impl SlabRef<'_> {
         unsafe { load_u32(self.base, field::PENDING_SLOT) }
     }
 
+    /// Loads the retention high-water field: the largest timestamp that
+    /// was ever committed, as far as the writer has recorded it. It can be
+    /// behind the newest row by one commit; use
+    /// [`SlabRef::retention_newest`] for what retention is decided by.
+    #[must_use]
+    pub fn high_water(&self) -> u64 {
+        // SAFETY: The header is inside the mapping and the field is aligned.
+        unsafe { load_u64(self.base, field::HIGH_WATER) }
+    }
+
     /// Reads a slot's timestamp.
     ///
     /// # Panics
@@ -723,16 +737,42 @@ impl SlabRef<'_> {
         SlotRead::Contended
     }
 
-    /// Whether nothing has been written yet.
+    /// Whether the slab holds no retained row.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.read_timestamp(self.cursor()) == 0
+        self.newest_timestamp().is_none()
+    }
+
+    /// The timestamp that decides what is retained: the largest that was
+    /// ever committed.
+    ///
+    /// That is the high-water field or the timestamp of the row at the
+    /// cursor, whichever is later. The field is stored just after the commit
+    /// that raises it, so right after a commit the row is ahead of it. The
+    /// row can be behind it for good: a row that was committed and then lost
+    /// to an interrupted write still decides what the ring keeps. Expiry is
+    /// not undone by losing the row that caused it.
+    ///
+    /// 0 for a slab nothing was ever committed to.
+    #[must_use]
+    pub fn retention_newest(&self) -> u64 {
+        self.high_water().max(self.read_timestamp(self.cursor()))
+    }
+
+    /// The slot a timestamp's row belongs in.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn slot_of(&self, timestamp: u64) -> u32 {
+        let interval = timestamp / self.geometry.interval_ns;
+        // Below slot_count, which is a u32.
+        (interval % u64::from(self.geometry.slot_count)) as u32
     }
 
     /// Whether a row with `timestamp` is still part of the ring, given the
-    /// timestamp of the newest row.
+    /// timestamp retention is decided by ([`SlabRef::retention_newest`]).
     ///
-    /// The ring holds one lap: the newest row's interval and the
+    /// The ring holds one lap: that timestamp's interval and the
     /// `slot_count - 1` intervals before it. A slot that has not been
     /// written since an earlier lap still holds that lap's row, and after a
     /// gap in time there can be many such slots. They are not retained: they
@@ -747,16 +787,18 @@ impl SlabRef<'_> {
         timestamp != 0 && row <= newest && newest - row < u64::from(self.geometry.slot_count)
     }
 
-    /// Whether the ring has gone round: a retained row sits in a slot after
-    /// the newest one's.
+    /// Whether the retained rows wrap round the end of the slab: one of
+    /// them sits in a slot after the newest one's.
     ///
     /// Looks at every slot after the cursor, not just the next: with gaps in
     /// time the next slot can be empty in a ring that has gone round.
     #[must_use]
     pub fn has_wrapped(&self) -> bool {
-        let cursor = self.cursor();
-        let newest = self.read_timestamp(cursor);
-        (cursor + 1..self.slot_count())
+        if self.newest_timestamp().is_none() {
+            return false;
+        }
+        let newest = self.retention_newest();
+        (self.cursor() + 1..self.slot_count())
             .any(|slot_index| self.is_retained(self.read_timestamp(slot_index), newest))
     }
 
@@ -774,23 +816,27 @@ impl SlabRef<'_> {
         }
     }
 
-    /// The timestamp of the newest row, if there is one.
+    /// The timestamp of the newest retained row, if there is one.
+    ///
+    /// The cursor names the row with the largest timestamp in the slab. If
+    /// that one is not retained, none is.
     #[must_use]
     pub fn newest_timestamp(&self) -> Option<u64> {
         let timestamp = self.read_timestamp(self.cursor());
-        (timestamp != 0).then_some(timestamp)
+        self.is_retained(timestamp, self.retention_newest())
+            .then_some(timestamp)
     }
 
     /// The timestamp of the oldest retained row, if there is one.
     ///
-    /// Scans forward from the slot after the newest, which is oldest first
-    /// for the rows of one lap, and skips slots that are empty or hold a row
-    /// from an earlier lap. Nothing has to be remembered from an earlier
-    /// look at the slab.
+    /// Scans forward from the slot after the one the newest interval
+    /// belongs in, which is oldest first for the rows of one lap, and skips
+    /// slots that are empty or hold a row from an earlier lap. Nothing has
+    /// to be remembered from an earlier look at the slab.
     #[must_use]
     pub fn oldest_timestamp(&self) -> Option<u64> {
-        let mut slot_index = self.cursor();
-        let newest = self.read_timestamp(slot_index);
+        let newest = self.retention_newest();
+        let mut slot_index = self.slot_of(newest);
         for _ in 0..self.slot_count() {
             slot_index = self.slot_after(slot_index);
             let timestamp = self.read_timestamp(slot_index);
@@ -802,8 +848,9 @@ impl SlabRef<'_> {
     }
 
     /// Reads one series' value in a slot as [`SlabRef::read_slot`] does, and
-    /// in the same two loads of the sequence reads the newest row, to tell
-    /// whether the slot's row is still retained.
+    /// between the same two loads of the sequence reads what retention is
+    /// decided by ([`SlabRef::retention_newest`]), to tell whether the
+    /// slot's row is still retained.
     ///
     /// A row that is not retained ([`SlabRef::is_retained`]) is returned as
     /// a slot that was never written: timestamp 0 and NaN.
@@ -819,7 +866,7 @@ impl SlabRef<'_> {
             fence(Ordering::Acquire);
             let timestamp = self.read_timestamp(slot_index);
             let value = self.read_value(slot_index, series_column);
-            let newest = self.read_timestamp(self.cursor());
+            let newest = self.retention_newest();
             fence(Ordering::Acquire);
             let after = self.write_seq();
 
@@ -935,6 +982,9 @@ pub struct Slab {
     /// The write sequence, as last stored to the header. Kept here so that a
     /// write stores it without loading it first.
     write_seq: u64,
+    /// The retention high-water mark, as last stored to the header or about
+    /// to be: the largest timestamp this slab has ever had committed.
+    high_water: u64,
     /// The slab file, open and exclusively locked for as long as this value
     /// lives. This is what makes it the file's only writable owner: see
     /// [`Slab::open`]. Dropped after the mapping, which is declared first.
@@ -1095,6 +1145,7 @@ impl Slab {
             layout,
             path: path_str,
             write_seq: 0,
+            high_water: 0,
             _file: Some(file),
             _lease: Some(Arc::clone(lease)),
         };
@@ -1197,6 +1248,25 @@ impl Slab {
     ///
     /// and the same holds for a recovery that stops, which changes only
     /// that slot and the cursor before it makes the sequence even.
+    ///
+    /// # What had expired stays expired
+    ///
+    /// A ring keeps one lap behind the latest interval ever committed.
+    /// Recovery can empty the row of that interval, and the largest
+    /// timestamp left is then an older one. Retention is not taken from
+    /// that: the header's high-water mark holds the largest timestamp that
+    /// was ever committed, and recovery does not touch it.
+    ///
+    /// The mark is stored after the commit that raises it is published,
+    /// never inside a write, and on every open it is raised to the newest
+    /// row if it is behind it. So a write that stopped before it was
+    /// published has not moved the mark and has let nothing expire; a row
+    /// that was published and whose mark was not yet stored is still there
+    /// to take it from; and while a write is open the mark is at least
+    /// every timestamp committed before that write began. A slab with a
+    /// write open and a later timestamp in some other slot was not left by
+    /// this protocol, and is refused with
+    /// [`SlabIoError::RecoveryRequired`] before anything is stored.
     ///
     /// What is lost is the whole interrupted row: the write that was in
     /// progress, and any values already committed to the same slot for the
@@ -1301,6 +1371,7 @@ impl Slab {
             layout,
             path: path_str,
             write_seq,
+            high_water: 0,
             _file: Some(file),
             _lease: Some(Arc::clone(lease)),
         })
@@ -1312,7 +1383,9 @@ impl Slab {
     /// says yes; a test passes one that says no at some point, which leaves
     /// the bytes as a process ending there would, and is an error.
     fn recover(&mut self, gate: RecoveryGate<'_>) -> Result<()> {
+        self.high_water = self.view().high_water();
         if self.write_seq & 1 == 0 {
+            self.settle_high_water();
             return Ok(());
         }
 
@@ -1328,8 +1401,36 @@ impl Slab {
             .into());
         }
 
+        // The high-water mark is what keeps expired rows expired once the
+        // pending row is emptied, so it has to be one this writer's
+        // protocol could have left: at least every timestamp that was
+        // committed before the interrupted write began, which is every
+        // timestamp outside the pending slot. A field that is behind one of
+        // them was not written by that protocol, and there is then no
+        // telling what had expired. Checked before anything is stored.
+        let view = self.view();
+        let ahead = (0..self.geometry.slot_count)
+            .filter(|&slot_index| slot_index != pending)
+            .map(|slot_index| (view.read_timestamp(slot_index), slot_index))
+            .filter(|&(timestamp, _)| timestamp > self.high_water)
+            .max();
+        if let Some((timestamp, slot_index)) = ahead {
+            return Err(SlabIoError::RecoveryRequired {
+                path: self.path.clone(),
+                reason: format!(
+                    "a write to slot {pending} was in progress, and slot {slot_index} holds \
+                     timestamp {timestamp}, which is later than the retention high-water mark \
+                     {}; what the slab had let expire cannot be established",
+                    self.high_water
+                ),
+            }
+            .into());
+        }
+
         if self.invalidate_slot(pending, gate) && self.rebuild_cursor(gate) && gate() {
             self.publish();
+            // Nothing to raise: every row left is at or below the mark.
+            self.settle_high_water();
             return Ok(());
         }
         // Only a test's gate gets here. The slab is not usable: its sequence
@@ -1497,12 +1598,43 @@ impl Slab {
         Ok(SlotWriter {
             slab: self,
             slot_index,
+            timestamp: 0,
         })
     }
 
     /// Makes the write sequence even: everything stored since it went odd
     /// becomes what readers see.
     #[inline]
+    /// Raises the high-water mark to the newest row's timestamp, if it is
+    /// behind it.
+    ///
+    /// A commit stores the mark after it publishes, so a writer that
+    /// stopped between the two left a committed row ahead of the mark. The
+    /// sequence is even then and the row is there to read, so nothing is
+    /// lost: this stores what that writer was about to. It runs on every
+    /// open, before any write can begin, which is what lets recovery rely
+    /// on the mark covering every committed row.
+    fn settle_high_water(&mut self) {
+        let view = self.view();
+        let newest = view.read_timestamp(view.cursor());
+        self.raise_high_water(newest);
+    }
+
+    /// Stores `timestamp` as the high-water mark if it is later than the
+    /// mark. Only ever called for a timestamp whose row has been published.
+    ///
+    /// Readers take the later of the mark and the newest row
+    /// ([`SlabRef::retention_newest`]), and the row is already published, so
+    /// this store changes nothing a reader computes. It is not part of a
+    /// write and needs no sequence.
+    #[inline]
+    fn raise_high_water(&mut self, timestamp: u64) {
+        if timestamp > self.high_water {
+            self.high_water = timestamp;
+            self.store_header_u64(field::HIGH_WATER, timestamp, Ordering::Relaxed);
+        }
+    }
+
     fn publish(&mut self) {
         debug_assert!(self.write_seq & 1 == 1);
         // Every store of the change is in memory before the even sequence
@@ -1736,6 +1868,7 @@ impl Slab {
             layout,
             path,
             write_seq: 0,
+            high_water: 0,
             _file: None,
             _lease: None,
         };
@@ -1761,6 +1894,7 @@ impl Slab {
             layout,
             path,
             write_seq,
+            high_water: 0,
             _file: None,
             _lease: None,
         };
@@ -1799,6 +1933,7 @@ impl Slab {
             layout,
             path,
             write_seq,
+            high_water: 0,
             _file: None,
             _lease: None,
         };
@@ -1855,6 +1990,8 @@ impl Slab {
 pub struct SlotWriter<'a> {
     slab: &'a mut Slab,
     slot_index: u32,
+    /// The timestamp this write stored, or 0 if it stored none.
+    timestamp: u64,
 }
 
 impl SlotWriter<'_> {
@@ -1889,6 +2026,7 @@ impl SlotWriter<'_> {
     /// Sets the slot's timestamp.
     #[inline]
     pub fn set_timestamp(&mut self, timestamp: u64) {
+        self.timestamp = timestamp;
         // SAFETY: begin_write checked the slot.
         unsafe { self.slab.store_timestamp(self.slot_index, timestamp) };
     }
@@ -1919,6 +2057,10 @@ impl SlotWriter<'_> {
     pub fn commit(self) {
         let mut this = ManuallyDrop::new(self);
         this.slab.publish();
+        // After the publish, never before: a write that stops short of
+        // being published must not have let anything expire.
+        let timestamp = this.timestamp;
+        this.slab.raise_high_water(timestamp);
     }
 }
 
@@ -2204,6 +2346,8 @@ mod tests {
         assert_eq!(field::WRITE_CURSOR, 32);
         assert_eq!(field::SERIES_COUNT, 36);
         assert_eq!(field::WRITE_SEQ, 40);
+        assert_eq!(field::PENDING_SLOT, 48);
+        assert_eq!(field::HIGH_WATER, 56);
         assert_eq!(HEADER_SIZE, 64);
     }
 
