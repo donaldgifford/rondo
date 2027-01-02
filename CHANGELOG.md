@@ -47,6 +47,11 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(slab)* [**breaking**] One writer per store, and undo an interrupted write (12B)
 - *(series)* [**breaking**] Give each schema's tiers that schema's series (12C)
 - *(store)* [**breaking**] Refuse what is out of range before it is used (12D)
+- *(slab)* Make every shared access atomic, on both sides (12H)
+- *(slab)* Give each slab file one writable owner (12I)
+- *(slab)* Refuse a write while another is open, in every build (12J)
+- *(store)* Do not open a store without its series index (12K)
+- *(ring)* Read a sparse ring the same before and after a reopen (12L)
 
 ### Refactor
 
