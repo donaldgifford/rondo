@@ -729,15 +729,35 @@ impl SlabRef<'_> {
         self.read_timestamp(self.cursor()) == 0
     }
 
-    /// Whether the ring has gone round at least once: the slot after the
-    /// newest one holds data.
+    /// Whether a row with `timestamp` is still part of the ring, given the
+    /// timestamp of the newest row.
+    ///
+    /// The ring holds one lap: the newest row's interval and the
+    /// `slot_count - 1` intervals before it. A slot that has not been
+    /// written since an earlier lap still holds that lap's row, and after a
+    /// gap in time there can be many such slots. They are not retained: they
+    /// are what the next write to the slot replaces. Nor is a slot that was
+    /// never written (timestamp 0).
+    #[inline]
+    #[must_use]
+    pub fn is_retained(&self, timestamp: u64, newest_timestamp: u64) -> bool {
+        let interval = self.geometry.interval_ns;
+        let newest = newest_timestamp / interval;
+        let row = timestamp / interval;
+        timestamp != 0 && row <= newest && newest - row < u64::from(self.geometry.slot_count)
+    }
+
+    /// Whether the ring has gone round: a retained row sits in a slot after
+    /// the newest one's.
+    ///
+    /// Looks at every slot after the cursor, not just the next: with gaps in
+    /// time the next slot can be empty in a ring that has gone round.
     #[must_use]
     pub fn has_wrapped(&self) -> bool {
-        let slot_count = self.slot_count();
-        if slot_count < 2 {
-            return false;
-        }
-        self.read_timestamp(self.slot_after(self.cursor())) != 0
+        let cursor = self.cursor();
+        let newest = self.read_timestamp(cursor);
+        (cursor + 1..self.slot_count())
+            .any(|slot_index| self.is_retained(self.read_timestamp(slot_index), newest))
     }
 
     /// The slot after `slot_index`, going round. `slot_index` must be below
@@ -754,29 +774,66 @@ impl SlabRef<'_> {
         }
     }
 
-    /// The timestamp of the newest write, if there is one.
+    /// The timestamp of the newest row, if there is one.
     #[must_use]
     pub fn newest_timestamp(&self) -> Option<u64> {
         let timestamp = self.read_timestamp(self.cursor());
         (timestamp != 0).then_some(timestamp)
     }
 
-    /// The timestamp of the oldest slot that holds data, if there is one.
+    /// The timestamp of the oldest retained row, if there is one.
     ///
-    /// Scans forward from the slot after the newest. That finds the oldest
-    /// whether or not the ring has wrapped, so nothing has to be remembered
-    /// from an earlier look at the slab.
+    /// Scans forward from the slot after the newest, which is oldest first
+    /// for the rows of one lap, and skips slots that are empty or hold a row
+    /// from an earlier lap. Nothing has to be remembered from an earlier
+    /// look at the slab.
     #[must_use]
     pub fn oldest_timestamp(&self) -> Option<u64> {
         let mut slot_index = self.cursor();
+        let newest = self.read_timestamp(slot_index);
         for _ in 0..self.slot_count() {
             slot_index = self.slot_after(slot_index);
             let timestamp = self.read_timestamp(slot_index);
-            if timestamp != 0 {
+            if self.is_retained(timestamp, newest) {
                 return Some(timestamp);
             }
         }
         None
+    }
+
+    /// Reads one series' value in a slot as [`SlabRef::read_slot`] does, and
+    /// in the same two loads of the sequence reads the newest row, to tell
+    /// whether the slot's row is still retained.
+    ///
+    /// A row that is not retained ([`SlabRef::is_retained`]) is returned as
+    /// a slot that was never written: timestamp 0 and NaN.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot_index` is not below `slot_count` or `series_column`
+    /// not below `max_series`.
+    #[must_use]
+    pub fn read_retained_slot(&self, slot_index: u32, series_column: u32) -> SlotRead {
+        for _ in 0..READ_RETRIES {
+            let before = self.write_seq();
+            fence(Ordering::Acquire);
+            let timestamp = self.read_timestamp(slot_index);
+            let value = self.read_value(slot_index, series_column);
+            let newest = self.read_timestamp(self.cursor());
+            fence(Ordering::Acquire);
+            let after = self.write_seq();
+
+            if before == after && before & 1 == 0 {
+                return if self.is_retained(timestamp, newest) {
+                    SlotRead::Value(timestamp, value)
+                } else {
+                    SlotRead::Value(0, f64::NAN)
+                };
+            }
+            std::hint::spin_loop();
+        }
+
+        SlotRead::Contended
     }
 }
 
@@ -2723,7 +2780,9 @@ mod tests {
             // None of these index with it.
             assert!(!reader.is_empty());
             assert_eq!(reader.newest_timestamp(), Some(1_000_000_000));
-            assert_eq!(reader.oldest_timestamp(), Some(2_000_000_000));
+            // Slot 0 is taken for the newest row, and the rows after it are
+            // then newer than the newest: not part of that ring.
+            assert_eq!(reader.oldest_timestamp(), Some(1_000_000_000));
             let _ = reader.has_wrapped();
         }
 

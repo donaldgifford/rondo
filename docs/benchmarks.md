@@ -143,6 +143,8 @@ iteration, which is the worst case for a write.
 | 2027-01-01 | Data region aligned, timestamps and values stored as atomics (slab format 2) | 8.6 ns | 8.7 ns each | 512 ns |
 | 2027-01-01 | Pending slot stored before every write; writes go through `SlotWriter` | 8.9 ns | 8.9 ns each | 537 ns |
 | 2027-01-01 | Handles checked against the series index; batches checked whole before writing | 9.2 ns | 9.3 ns each | 576 ns |
+| 2027-01-02 | A write refused while another is open; store order pinned with compiler fences | 9.1 ns | 9.2 ns each | 581 ns |
+| 2027-01-02 | Newest interval kept by the ring; a write older than the lap refused | 9.3 ns | 9.2 ns each | 578 ns |
 
 Measured on x86_64 Linux 6.18, Rust 1.101, with
 `cargo bench -p rondo --bench record -- --warm-up-time 1 --measurement-time 3`.
@@ -200,3 +202,15 @@ about 9.2 ns, and a batch of 30 from 494 ns to about 576 ns.
 
 This does not change the p99 figures of Benchmark A, which are bounded by
 the timer's resolution (about 41 ns).
+
+**2027-01-02, the open-write check and the newest interval.** Two changes
+to what a write does before it stores anything. `begin_write` tests the
+sequence for an open write in every build (one branch on a field the
+writer holds), and two `compiler_fence`s pin the order of the pending-slot,
+odd and even stores (no instruction). The ring compares the write's
+interval with the newest row's, which it keeps in memory, where it used to
+load the cursor from the slab. Two runs of each: 9.0 and 9.2 ns, then 9.6
+and 8.9 ns for one series; 280 and 273 ns, then 275 and 276 ns for 30
+series; 578 and 584 ns, then 574 and 583 ns for a batch of 30. The runs
+overlap the row before them, so neither change is one this benchmark can
+tell from noise.

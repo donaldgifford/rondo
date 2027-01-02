@@ -133,7 +133,9 @@ pub struct TierInfo {
     pub newest_timestamp: Option<u64>,
     /// Whether the tier is empty.
     pub is_empty: bool,
-    /// Whether the ring buffer has wrapped around.
+    /// Whether the retained rows wrap round the end of the slab: a row
+    /// older than the newest sits in a slot after it. Read from the slab, so
+    /// it is the same for a writer, a reader and a reopened store.
     pub has_wrapped: bool,
 }
 

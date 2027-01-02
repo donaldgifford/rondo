@@ -192,6 +192,25 @@ pub enum RecordError {
         max_series: u32,
     },
 
+    /// The timestamp is older than anything the tier still keeps.
+    ///
+    /// A ring holds the newest row's interval and the `slot_count - 1`
+    /// before it. A point from before that has no slot of its own: the
+    /// slot its interval maps to holds a newer row, which storing the point
+    /// would destroy. Nothing is written.
+    #[error(
+        "timestamp {timestamp} is older than the tier retains: its newest row is at \
+         {newest_interval_start} and it keeps {slot_count} intervals"
+    )]
+    Expired {
+        /// The timestamp that was refused.
+        timestamp: u64,
+        /// Start of the interval of the tier's newest row.
+        newest_interval_start: u64,
+        /// The number of intervals the tier keeps.
+        slot_count: u32,
+    },
+
     /// Write would exceed the ring buffer bounds.
     #[error("write would exceed ring buffer capacity")]
     BufferOverflow,

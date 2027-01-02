@@ -260,6 +260,11 @@ Two causes:
 - `RingBuffer` works out `has_wrapped` once, in `RingBuffer::new`, and the
   read iterator trusts it. A reader that opened before the ring wrapped
   walks only slots `0..=cursor` forever.
+  (Since then no iterator uses it: every one goes over all the slots from
+  the slot after the newest row's and keeps the rows of the current lap.
+  Judging by the one slot after the cursor also lost rows in the writer's
+  own process after a reopen, when that slot was empty in a ring that had
+  gone round.)
 - The series index is loaded once, in `Store::open`. A series registered
   later does not exist for the reader.
 

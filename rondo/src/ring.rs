@@ -37,8 +37,10 @@ use crate::slab::{Slab, SlabRef, SlotRead};
 pub struct RingBuffer {
     /// The underlying memory-mapped slab.
     slab: Slab,
-    /// Whether the ring buffer has wrapped around at least once.
-    has_wrapped: bool,
+    /// Start of the newest row's interval, or 0 before any write. A write
+    /// at or after it becomes the newest row; an earlier one fills in an
+    /// older slot and leaves the cursor where it is.
+    newest_interval_start_ns: u64,
     /// Timestamp of the last write, or 0 before any write. A write with the
     /// same timestamp knows its slot is already prepared without reading it.
     prepared_timestamp_ns: u64,
@@ -65,12 +67,17 @@ impl RingBuffer {
     /// # }
     /// ```
     pub fn new(slab: Slab) -> Self {
-        // Wrapping has occurred if the slot after the cursor holds data.
-        let has_wrapped = slab.view().has_wrapped();
+        // Taken from the slab, which is all that is known of a ring that
+        // was written before this process opened it.
+        let interval_ns = slab.interval_ns();
+        let newest_interval_start_ns = slab
+            .view()
+            .newest_timestamp()
+            .map_or(0, |timestamp| timestamp / interval_ns * interval_ns);
 
         Self {
             slab,
-            has_wrapped,
+            newest_interval_start_ns,
             prepared_timestamp_ns: 0,
         }
     }
@@ -88,6 +95,29 @@ impl RingBuffer {
     /// Consumes the ring buffer and returns the underlying slab.
     pub fn into_slab(self) -> Slab {
         self.slab
+    }
+
+    /// Refuses a timestamp from before the oldest interval the ring keeps.
+    ///
+    /// Its slot holds a newer row, possibly the newest. Writing it there
+    /// would replace that row with an older one, and the cursor would no
+    /// longer name the row with the latest interval, which is what readers
+    /// and a reopened ring go by.
+    #[inline]
+    fn check_retained(&self, timestamp_ns: u64, interval_start_ns: u64) -> Result<()> {
+        if interval_start_ns >= self.newest_interval_start_ns {
+            return Ok(());
+        }
+        let behind = (self.newest_interval_start_ns - interval_start_ns) / self.slab.interval_ns();
+        if behind < u64::from(self.slab.slot_count()) {
+            return Ok(());
+        }
+        Err(RecordError::Expired {
+            timestamp: timestamp_ns,
+            newest_interval_start: self.newest_interval_start_ns,
+            slot_count: self.slab.slot_count(),
+        }
+        .into())
     }
 
     /// Computes the slot for a timestamp, and the start of its interval.
@@ -205,14 +235,10 @@ impl RingBuffer {
         self.check_column(series_column)?;
 
         let (slot_index, interval_start_ns) = self.locate(timestamp_ns);
-        let current_cursor = self.slab.view().cursor();
-
-        // Check for wraparound: if new slot is less than cursor, we've wrapped
-        if slot_index < current_cursor && !self.has_wrapped {
-            self.has_wrapped = true;
-        }
-        // The cursor points to the slot of the newest write.
-        let newest = self.has_wrapped || slot_index >= current_cursor;
+        self.check_retained(timestamp_ns, interval_start_ns)?;
+        // The cursor names the newest row: the one with the latest interval,
+        // not the one written last.
+        let newest = interval_start_ns >= self.newest_interval_start_ns;
         let stale = self.stale_columns(slot_index, timestamp_ns, interval_start_ns);
 
         // Everything that can be refused has been. From here to the commit a
@@ -227,6 +253,9 @@ impl RingBuffer {
             slot.make_newest();
         }
         slot.commit();
+        if newest {
+            self.newest_interval_start_ns = interval_start_ns;
+        }
 
         Ok(())
     }
@@ -287,13 +316,8 @@ impl RingBuffer {
         }
 
         let (slot_index, interval_start_ns) = self.locate(timestamp_ns);
-        let current_cursor = self.slab.view().cursor();
-
-        // Check for wraparound
-        if slot_index < current_cursor && !self.has_wrapped {
-            self.has_wrapped = true;
-        }
-        let newest = self.has_wrapped || slot_index >= current_cursor;
+        self.check_retained(timestamp_ns, interval_start_ns)?;
+        let newest = interval_start_ns >= self.newest_interval_start_ns;
         let stale = self.stale_columns(slot_index, timestamp_ns, interval_start_ns);
 
         // The whole batch was checked above. From here to the commit a
@@ -310,6 +334,9 @@ impl RingBuffer {
             slot.make_newest();
         }
         slot.commit();
+        if newest {
+            self.newest_interval_start_ns = interval_start_ns;
+        }
 
         Ok(())
     }
@@ -375,21 +402,9 @@ impl RingBuffer {
     ///
     /// The oldest timestamp, or `None` if the buffer is empty.
     pub fn oldest_timestamp(&self) -> Option<u64> {
-        if self.is_empty() {
-            return None;
-        }
-
-        if self.has_wrapped {
-            // When wrapped, oldest data is after the cursor. Scan forward
-            // from there to find the first non-zero timestamp (slots may
-            // be uninitialized if the buffer hasn't been fully filled).
-            self.slab.view().oldest_timestamp()
-        } else {
-            // When not wrapped, find the first non-zero timestamp
-            (0..self.slab.slot_count())
-                .map(|slot| self.slab.read_timestamp(slot))
-                .find(|&timestamp| timestamp != 0)
-        }
+        // From the slot after the newest row, going round: oldest first,
+        // whether or not the ring has wrapped and however sparse it is.
+        self.slab.view().oldest_timestamp()
     }
 
     /// Returns the timestamp of the newest data in the ring buffer.
@@ -418,34 +433,29 @@ impl RingBuffer {
     ///
     /// # Returns
     ///
-    /// `true` if the write cursor has gone past slot_count at least once.
+    /// `true` if a retained row sits in a slot after the newest one's. Read
+    /// from the slab each time, so it is the same before and after a
+    /// reopen.
     pub fn has_wrapped(&self) -> bool {
-        self.has_wrapped
+        self.slab.view().has_wrapped()
     }
 
-    /// Returns the number of slots that contain valid data.
+    /// Returns the number of slots that hold a retained row.
     ///
     /// # Returns
     ///
-    /// The count of slots with non-zero timestamps.
+    /// The count of slots whose row is within one lap of the newest. Slots
+    /// that were never written, or not since an earlier lap, do not count.
     pub fn slots_used(&self) -> u32 {
-        if self.is_empty() {
+        let view = self.slab.view();
+        let Some(newest) = view.newest_timestamp() else {
             return 0;
-        }
-
-        if self.has_wrapped {
-            // When wrapped, all slots should be used
-            self.slab.slot_count()
-        } else {
-            // When not wrapped, count slots with non-zero timestamps
-            let mut count = 0;
-            for slot in 0..self.slab.slot_count() {
-                if self.slab.read_timestamp(slot) != 0 {
-                    count += 1;
-                }
-            }
-            count
-        }
+        };
+        let used = (0..view.slot_count())
+            .filter(|&slot| view.is_retained(view.read_timestamp(slot), newest))
+            .count();
+        // At most slot_count, which is a u32.
+        u32::try_from(used).unwrap_or(u32::MAX)
     }
 }
 
@@ -463,6 +473,9 @@ pub struct RingIterator<'a> {
     slots_remaining: u32,
     /// Whether another process may be writing while this iterates.
     live: bool,
+    /// The newest row's timestamp when the iterator was made. Decides which
+    /// rows are retained when nothing else can write (`live` is false).
+    newest_ns: u64,
     contended: u32,
 }
 
@@ -470,17 +483,17 @@ impl<'a> RingIterator<'a> {
     /// Creates an iterator for the process that owns the ring.
     fn new(ring: &'a RingBuffer, series_column: u32, start_ns: u64, end_ns: u64) -> Self {
         let slab = ring.slab.view();
-        let slot_count = slab.slot_count();
         let cursor = slab.cursor();
+        let newest_ns = slab.read_timestamp(cursor);
 
-        let (current_slot, slots_remaining) = if ring.is_empty() {
+        // Every slot, starting after the newest row's. For the rows of one
+        // lap that is oldest first, with or without wrapping and with any
+        // gaps. What a slot holds is decided row by row in `next`: nothing is
+        // concluded from the slots around it.
+        let (current_slot, slots_remaining) = if newest_ns == 0 {
             (0, 0)
-        } else if ring.has_wrapped {
-            // When wrapped, start from the oldest slot.
-            (slab.slot_after(cursor), slot_count)
         } else {
-            // When not wrapped, start from slot 0.
-            (0, cursor + 1)
+            (slab.slot_after(cursor), slab.slot_count())
         };
 
         Self {
@@ -491,6 +504,7 @@ impl<'a> RingIterator<'a> {
             current_slot,
             slots_remaining,
             live: false,
+            newest_ns,
             contended: 0,
         }
     }
@@ -524,6 +538,7 @@ impl<'a> RingIterator<'a> {
             current_slot: slab.slot_after(slab.cursor()),
             slots_remaining: slab.slot_count(),
             live: true,
+            newest_ns: 0,
             contended: 0,
         })
     }
@@ -546,7 +561,10 @@ impl Iterator for RingIterator<'_> {
             self.slots_remaining -= 1;
 
             let (timestamp, value) = if self.live {
-                match self.slab.read_slot(slot, self.series_column) {
+                // The writer may move the newest row while this iterates, so
+                // whether a row is retained is decided together with
+                // reading it.
+                match self.slab.read_retained_slot(slot, self.series_column) {
                     SlotRead::Value(timestamp, value) => (timestamp, value),
                     SlotRead::Contended => {
                         self.contended += 1;
@@ -554,14 +572,19 @@ impl Iterator for RingIterator<'_> {
                     }
                 }
             } else {
-                (
-                    self.slab.read_timestamp(slot),
-                    self.slab.read_value(slot, self.series_column),
-                )
+                let timestamp = self.slab.read_timestamp(slot);
+                if !self.slab.is_retained(timestamp, self.newest_ns) {
+                    continue;
+                }
+                (timestamp, self.slab.read_value(slot, self.series_column))
             };
 
             // Check if timestamp is within range and value is valid
-            if timestamp >= self.start_ns && timestamp < self.end_ns && !value.is_nan() {
+            if timestamp != 0
+                && timestamp >= self.start_ns
+                && timestamp < self.end_ns
+                && !value.is_nan()
+            {
                 return Some((timestamp, value));
             }
         }

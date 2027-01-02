@@ -104,8 +104,10 @@ The stores of steps 2 and 3 reach memory in that order, and every store of step 
 A reader is a different process with the file mapped read-only. For each point it:
 
 1. loads `write_seq`; if it is odd, tries again;
-2. loads the slot's timestamp and the series' value;
+2. loads the slot's timestamp and the series' value, and the cursor and the timestamp of the row it names;
 3. loads `write_seq` again; if it differs from step 1, tries again.
+
+The row is returned if it is retained with respect to that newest row ("What a tier holds"); both were read between the same two loads of the sequence.
 
 A point is returned only after two equal, even loads of `write_seq` around it. After 64 tries the reader gives up on that slot: the point is left out and counted in `QueryResult::contended()`. That is the only outcome of running out of tries. A reader never returns what it read under an odd or changing sequence, and never decides on its own that the writer has died.
 
@@ -230,7 +232,18 @@ Given a timestamp in nanoseconds:
 slot = (timestamp_ns / interval_ns) % slot_count
 ```
 
-This maps any timestamp to a fixed slot, enabling O(1) writes. When a new write lands on a slot that already has data, the old data is silently overwritten (round-robin behavior).
+This maps any timestamp to a fixed slot, enabling O(1) writes. When a new write lands on a slot that holds a row of an earlier interval, that row is replaced (round-robin behavior).
+
+A slot is chosen by the interval, not by the order of writes, so a series that is not recorded every interval leaves empty slots between its rows.
+
+### What a tier holds
+
+A tier holds one lap: the interval of its newest row and the `slot_count - 1` intervals before it. A row is **retained** if its timestamp is not 0 and its interval is one of those. Every reader of a slab, the writer's queries and another process's alike, goes over all `slot_count` slots starting at the slot after the newest row's and returns the retained rows, which come out oldest first. Nothing is concluded from whether one slot is empty, and nothing is remembered from an earlier open: the same bytes give the same rows to a writer, to a reader and to either after a reopen.
+
+Two things follow:
+
+- A slot that has not been written since an earlier lap still holds that lap's row. After a gap in recording there can be many. They are not retained and are not returned, although the bytes stay until the slot is written again.
+- A write for an interval older than the lap is refused with `RecordError::Expired` and stores nothing. Its slot belongs to a newer row, and storing it would replace that row with an older one. A write that is late but inside the lap fills its own slot.
 
 ## Sentinel Values
 
@@ -243,10 +256,11 @@ Slots that have never been written contain `0` for the timestamp and `NaN` for t
 
 The `write_cursor` field in the header is the slot of the newest row. It is always less than `slot_count`; a value that is not is refused when the slab is opened, and a reader that finds one later refuses the query. It is used to determine:
 
-- Whether the ring has wrapped (the slot after the cursor holds data)
-- The newest row, and from there the oldest: the first slot after the cursor that holds data
+- The newest row, and so which rows are retained (see "What a tier holds")
+- The oldest row: the first retained row in the slots after the cursor, going round
+- Whether the retained rows wrap round the end of the slab (`has_wrapped`): one of them is in a slot after the cursor
 
-A write to an older interval than the newest row does not move it.
+The cursor names the row with the latest interval, not the row written last: a write to an older interval than the newest row does not move it. A writer that opens a slab takes the newest interval from the row at the cursor.
 
 ## Consolidation Cursors
 

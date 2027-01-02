@@ -130,7 +130,10 @@ fn a_ring_writes_wraps_clears_and_reads_within_its_slab() {
                 ring.write_batch(&entries, at).unwrap();
             }
         }
-        assert!(ring.has_wrapped());
+        // Rows 8..12 are in slots 0..4, in order: gone round three times,
+        // and not wrapped round the end as it lies.
+        assert!(!ring.has_wrapped());
+        assert_eq!(ring.slots_used(), 4);
         for column in 0..max_series {
             let points: Vec<_> = ring.read(column, 1, u64::MAX).unwrap().collect();
             let expected: Vec<_> = (8..12u32)
@@ -524,4 +527,173 @@ fn an_index_outside_the_slab_panics_before_it_is_used() {
     assert!(slab.set_series_directory(&[0, 4]).is_err());
     assert!(slab.set_series_directory(&[0, 1, 2, 3, 4]).is_err());
     assert_eq!(settled(slab.memory_words()), before);
+}
+
+/// Ten slots and rows for intervals 8, 9, 10 and 12, which land in slots 8,
+/// 9, 0 and 2. The slot after the newest row's is empty, in a ring that has
+/// gone round.
+fn sparse() -> RingBuffer {
+    let mut ring = RingBuffer::new(Slab::memory_create(shape(10, 2)).unwrap());
+    for i in [8, 9, 10, 12u32] {
+        ring.write(0, marker(i, 0), BASE + u64::from(i) * SECOND)
+            .unwrap();
+    }
+    ring
+}
+
+fn rows(intervals: &[u32]) -> Vec<(u64, f64)> {
+    intervals
+        .iter()
+        .map(|&i| (BASE + u64::from(i) * SECOND, marker(i, 0)))
+        .collect()
+}
+
+/// What the writer's iterator, a reader's and the summary say of a ring.
+fn assert_holds(ring: &RingBuffer, intervals: &[u32], what: &str) {
+    let expected = rows(intervals);
+    let read: Vec<_> = ring.read(0, 1, u64::MAX).unwrap().collect();
+    assert_eq!(read, expected, "{what}: writer");
+    let live = RingIterator::live(ring.slab().view(), 0, 1, u64::MAX).unwrap();
+    assert_eq!(live.collect::<Vec<_>>(), expected, "{what}: reader");
+    assert_eq!(
+        ring.oldest_timestamp(),
+        expected.first().map(|row| row.0),
+        "{what}"
+    );
+    assert_eq!(
+        ring.newest_timestamp(),
+        expected.last().map(|row| row.0),
+        "{what}"
+    );
+    assert_eq!(ring.slots_used() as usize, expected.len(), "{what}");
+}
+
+#[test]
+fn a_sparse_ring_reads_the_same_after_it_is_reopened() {
+    let ring = sparse();
+    assert_eq!(ring.slab().write_cursor(), 2);
+    assert_eq!(
+        ring.slab().read_timestamp(3),
+        0,
+        "the slot after the newest"
+    );
+    assert_holds(&ring, &[8, 9, 10, 12], "as written");
+    assert!(ring.has_wrapped());
+
+    let mut reopened = RingBuffer::new(reopen(ring.slab()));
+    assert_holds(&reopened, &[8, 9, 10, 12], "reopened");
+    assert!(reopened.has_wrapped());
+
+    // And goes on as the first would have: a late point fills its slot and
+    // leaves the newest row the newest, a new one moves on.
+    reopened
+        .write(0, marker(11, 0), BASE + 11 * SECOND)
+        .unwrap();
+    assert_eq!(reopened.slab().write_cursor(), 2);
+    assert_holds(&reopened, &[8, 9, 10, 11, 12], "a late point");
+    reopened
+        .write(0, marker(13, 0), BASE + 13 * SECOND)
+        .unwrap();
+    assert_eq!(reopened.slab().write_cursor(), 3);
+    assert_holds(&reopened, &[8, 9, 10, 11, 12, 13], "a new point");
+}
+
+#[test]
+fn rows_left_from_an_earlier_lap_are_not_read() {
+    // A full lap, and then nothing for a while.
+    let mut ring = RingBuffer::new(Slab::memory_create(shape(10, 2)).unwrap());
+    for i in 0..10u32 {
+        ring.write(0, marker(i, 0), BASE + u64::from(i) * SECOND)
+            .unwrap();
+    }
+    assert_holds(&ring, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "one lap");
+    assert!(!ring.has_wrapped());
+
+    // Interval 14 keeps 5..=14. Rows 0..=3 are still in their slots and are
+    // no longer part of the ring.
+    ring.write(0, marker(14, 0), BASE + 14 * SECOND).unwrap();
+    assert_holds(&ring, &[5, 6, 7, 8, 9, 14], "after a gap");
+    assert_holds(
+        &RingBuffer::new(reopen(ring.slab())),
+        &[5, 6, 7, 8, 9, 14],
+        "after a gap, reopened",
+    );
+
+    // Interval 25 keeps 16..=25: everything before it is gone.
+    ring.write(0, marker(25, 0), BASE + 25 * SECOND).unwrap();
+    assert_holds(&ring, &[25], "after a longer gap");
+    assert!(!ring.has_wrapped());
+
+    // A point that is late and still inside the lap has a slot. One from
+    // before the lap does not: its slot belongs to a newer row, here the
+    // newest. It is refused and nothing is stored.
+    ring.write(0, marker(17, 0), BASE + 17 * SECOND).unwrap();
+    let before = ring.slab().memory_words();
+    for i in [15u32, 5, 0] {
+        let error = ring
+            .write(0, 1.0, BASE + u64::from(i) * SECOND)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RondoError::Record(crate::error::RecordError::Expired { .. })
+            ),
+            "{error}"
+        );
+        assert!(
+            ring.write_batch(&[(0, 1.0), (1, 2.0)], BASE + u64::from(i) * SECOND)
+                .is_err()
+        );
+    }
+    assert_eq!(ring.slab().memory_words(), before);
+    assert_holds(&ring, &[17, 25], "a late point");
+    assert!(ring.has_wrapped());
+    assert_holds(
+        &RingBuffer::new(reopen(ring.slab())),
+        &[17, 25],
+        "a late point, reopened",
+    );
+}
+
+/// A write to `slot` of a two-column slab that a process stopped inside.
+fn stop_write(slab: &mut Slab, slot: u32) {
+    let mut writer = slab.begin_write(slot).unwrap();
+    writer.clear(2);
+    writer.set_timestamp(BASE + (20 + u64::from(slot)) * SECOND);
+    // A process that stops runs no destructor.
+    std::mem::forget(writer);
+}
+
+#[test]
+fn a_sparse_ring_reads_what_is_left_after_a_recovery() {
+    // A write of a new row, interval 13 in slot 3, that stopped: undone, and
+    // the four rows are as they were.
+    let mut slab = sparse().into_slab();
+    stop_write(&mut slab, 3);
+    let ring = RingBuffer::new(reopen(&slab));
+    assert_eq!(ring.slab().write_cursor(), 2);
+    assert_holds(&ring, &[8, 9, 10, 12], "a new row undone");
+
+    // A write to the newest row, in slot 2, that stopped: that row is lost.
+    // The newest left is interval 10 in slot 0, with empty slots on both
+    // sides of it and the older rows at the far end of the slab.
+    let mut slab = sparse().into_slab();
+    stop_write(&mut slab, 2);
+    let mut ring = RingBuffer::new(reopen(&slab));
+    assert_eq!(ring.slab().write_cursor(), 0);
+    assert_holds(&ring, &[8, 9, 10], "the newest row lost");
+    assert!(ring.has_wrapped());
+
+    // A write to a row in the middle, interval 9 in slot 9, that stopped.
+    let mut slab = sparse().into_slab();
+    stop_write(&mut slab, 9);
+    assert_holds(
+        &RingBuffer::new(reopen(&slab)),
+        &[8, 10, 12],
+        "a middle row lost",
+    );
+
+    // The ring that lost its newest row takes interval 12 again.
+    ring.write(0, marker(12, 0), BASE + 12 * SECOND).unwrap();
+    assert_holds(&ring, &[8, 9, 10, 12], "written again");
 }
