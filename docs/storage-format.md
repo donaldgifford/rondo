@@ -62,6 +62,8 @@ A slab is created, and opened, only if all of these hold. They are checked with 
 
 A store opened for writing or reading also checks `meta.json` (each schema valid, each hash the hash of its schema) and `series_index.bin` (per schema: IDs exactly `0..n`, `n` at most `max_series`, each series in the column of its ID) before it uses either.
 
+`series_index.bin` is the only record of which series owns which column, and a store that exists always has one: it is written when the store is created. Opening a store without it fails with `StoreError::SeriesIndexMissing`; an index that cannot be read or parsed fails too, as an I/O error or as corrupted metadata. No empty index is put in its place. Each slab's series directory is then compared with the index: a slab may know of fewer series than the index (a registration that stopped before it reached that slab, which opening for writing finishes), never of more, and never of a series in another column. All of this is checked with the slabs mapped read-only, before a writer recovers or writes anything, so a store that fails to open is byte for byte as it was. There is no repair tool: the index has to be restored.
+
 ## One writer per store
 
 A store has at most one writer at a time, in any process. The writer holds an exclusive advisory lock (`flock`, through `File::try_lock`) on `.rondo.lock` in the store directory for as long as it has the store open.

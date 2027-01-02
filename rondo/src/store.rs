@@ -555,34 +555,45 @@ impl Store {
         hashes: &[u64],
         lease: Arc<WriterLease>,
     ) -> Result<Self> {
-        // Open existing slab files
-        let mut rings = Vec::with_capacity(schemas.len());
+        // The series index first, and whole. It is the only record of which
+        // series is in which column, so a store that exists is not opened
+        // without it: an empty one in its place would give the old series'
+        // columns, and their data, to the next series registered.
+        let registry = SeriesRegistry::load(path.join(SERIES_INDEX_FILE), schemas.clone())?;
 
+        let slab_path = |schema_index: usize, tier_index: usize| {
+            path.join(format!("schema_{schema_index}"))
+                .join(format!("tier_{tier_index}.slab"))
+        };
+
+        // Then every slab, read-only: its shape against its tier, and its
+        // series directory against the index. Nothing has been written yet,
+        // not even a recovery, so a store that fails here is as it was.
         for (schema_index, schema) in schemas.iter().enumerate() {
-            let mut schema_rings = Vec::with_capacity(schema.tiers.len());
-
             for tier_index in 0..schema.tiers.len() {
-                let slab_path = path
-                    .join(format!("schema_{}", schema_index))
-                    .join(format!("tier_{}.slab", tier_index));
-
+                let slab_path = slab_path(schema_index, tier_index);
                 let expected = tier_geometry(schema, hashes[schema_index], tier_index)?;
-                let slab = Slab::open(&slab_path, &lease)?;
-                check_tier_geometry(&slab_path, slab.geometry(), expected)?;
-                schema_rings.push(RingBuffer::new(slab));
+                let slab = crate::slab::SlabView::open(&slab_path)?;
+                check_tier_geometry(&slab_path, slab.view().geometry(), expected)?;
+                registry.check_slab(schema_index, slab.view(), slab.path())?;
             }
-
-            rings.push(schema_rings);
         }
 
-        // Load series registry
-        let series_index_path = path.join(SERIES_INDEX_FILE);
-        let registry = if series_index_path.exists() {
-            SeriesRegistry::load(&series_index_path, schemas.clone())?
-        } else {
-            // Handle case where series index doesn't exist (legacy or corrupted)
-            SeriesRegistry::new(schemas.clone())
-        };
+        // Only now for writing, which undoes an interrupted write.
+        let mut rings = Vec::with_capacity(schemas.len());
+        for (schema_index, schema) in schemas.iter().enumerate() {
+            let mut schema_rings = Vec::with_capacity(schema.tiers.len());
+            for tier_index in 0..schema.tiers.len() {
+                let slab_path = slab_path(schema_index, tier_index);
+                let expected = tier_geometry(schema, hashes[schema_index], tier_index)?;
+                let slab = Slab::open(&slab_path, &lease)?;
+                // Again, now that the file cannot change under this writer.
+                check_tier_geometry(&slab_path, slab.geometry(), expected)?;
+                registry.check_slab(schema_index, slab.view(), slab.path())?;
+                schema_rings.push(RingBuffer::new(slab));
+            }
+            rings.push(schema_rings);
+        }
 
         let mut store = Self {
             path,
@@ -593,9 +604,9 @@ impl Store {
         };
 
         // The index is the record of what is registered; the slabs carry a
-        // copy. Writing it again on every open repairs a registration that
-        // stopped between the two, and refuses an index the slabs cannot
-        // hold.
+        // copy. Writing it again on every open finishes a registration that
+        // stopped between the two. The checks above have made sure this
+        // only ever adds: no series a slab holds is moved or dropped.
         for schema_index in 0..store.schemas.len() {
             store.sync_schema(schema_index)?;
         }

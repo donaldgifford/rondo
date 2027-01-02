@@ -517,15 +517,26 @@ impl SeriesRegistry {
     /// Returns an error if the file cannot be read or parsed, or if the
     /// schemas don't match the saved index.
     pub fn load<P: AsRef<Path>>(path: P, schemas: Vec<SchemaConfig>) -> Result<Self> {
-        let json = std::fs::read_to_string(path).map_err(|e| {
-            crate::error::StoreError::DirectoryAccess {
-                path: "series_index.bin".to_string(),
-                source: e,
+        let path = path.as_ref();
+        let shown = path.display().to_string();
+        let json = std::fs::read_to_string(path).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                crate::error::StoreError::SeriesIndexMissing {
+                    path: shown.clone(),
+                }
+            } else {
+                crate::error::StoreError::DirectoryAccess {
+                    path: shown.clone(),
+                    source,
+                }
             }
         })?;
 
-        let index: SeriesIndex =
-            serde_json::from_str(&json).map_err(crate::error::StoreError::MetadataSerialize)?;
+        let index: SeriesIndex = serde_json::from_str(&json).map_err(|e| {
+            crate::error::StoreError::CorruptedMetadata {
+                reason: format!("series index '{shown}' cannot be read: {e}"),
+            }
+        })?;
 
         // Validate schema count matches
         if schemas.len() != index.next_series_id.len() {
@@ -628,6 +639,59 @@ impl SeriesRegistry {
                      column is its ID"
                 ))
                 .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that a slab's series directory is one this registry could
+    /// have written, before anything is written to it.
+    ///
+    /// The index is saved before a slab is told of a new series, so a slab
+    /// never knows of more series than the index does, and never has a
+    /// series in a column the index does not give it. A slab may know of
+    /// fewer: a registration that stopped before it reached the slab.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptedMetadata`](crate::error::StoreError)
+    /// if the slab holds more series than the index, or holds a series
+    /// where the index has none or has another column.
+    pub fn check_slab(
+        &self,
+        schema_index: usize,
+        slab: crate::slab::SlabRef<'_>,
+        slab_path: &str,
+    ) -> Result<()> {
+        let corrupted = |reason: String| crate::error::StoreError::CorruptedMetadata {
+            reason: format!("slab '{slab_path}' and the series index disagree: {reason}"),
+        };
+        let registered = self.series_count(schema_index);
+        let in_slab = slab.series_count();
+        if in_slab > registered {
+            return Err(corrupted(format!(
+                "the slab holds {in_slab} series, the index {registered}"
+            ))
+            .into());
+        }
+        for series_id in 0..slab.max_series() {
+            match slab.series_column(series_id) {
+                // Columns are handed out in step with series IDs.
+                Some(column) if series_id < registered && column == series_id => {}
+                Some(column) => {
+                    return Err(corrupted(format!(
+                        "the slab has series {series_id} in column {column}, and the index \
+                         has {registered} series"
+                    ))
+                    .into());
+                }
+                None if series_id < in_slab => {
+                    return Err(corrupted(format!(
+                        "the slab counts {in_slab} series and has none at {series_id}"
+                    ))
+                    .into());
+                }
+                None => {}
             }
         }
         Ok(())

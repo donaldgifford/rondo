@@ -98,6 +98,11 @@ impl StoreReader {
         }
 
         let registry = Self::load_registry(&path, &schemas)?;
+        for (schema_index, tiers) in slabs.iter().enumerate() {
+            for slab in tiers {
+                registry.check_slab(schema_index, slab.view(), slab.path())?;
+            }
+        }
 
         Ok(Self {
             path,
@@ -109,12 +114,10 @@ impl StoreReader {
 
     /// Loads the series index, or an empty one if the store has none yet.
     fn load_registry(path: &Path, schemas: &[SchemaConfig]) -> Result<SeriesRegistry> {
-        let index_path = path.join(SERIES_INDEX_FILE);
-        if index_path.exists() {
-            SeriesRegistry::load(&index_path, schemas.to_vec())
-        } else {
-            Ok(SeriesRegistry::new(schemas.to_vec()))
-        }
+        // A store always has a series index: it is written when the store is
+        // created. Without it there is no telling which series a column
+        // belongs to, so there is nothing to read.
+        SeriesRegistry::load(path.join(SERIES_INDEX_FILE), schemas.to_vec())
     }
 
     /// Whether the writer has registered series this reader has not loaded.
@@ -145,7 +148,14 @@ impl StoreReader {
         if !self.is_stale() {
             return Ok(false);
         }
+        // Loaded and checked before it replaces the one in use, so that a
+        // failed refresh leaves this reader as it was.
         let registry = Self::load_registry(&self.path, &self.schemas)?;
+        for (schema_index, tiers) in self.slabs.iter().enumerate() {
+            for slab in tiers {
+                registry.check_slab(schema_index, slab.view(), slab.path())?;
+            }
+        }
         let changed = registry.total_series_count() != self.registry.total_series_count();
         self.registry = registry;
         Ok(changed)

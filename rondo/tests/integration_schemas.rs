@@ -184,8 +184,16 @@ fn interleaved_registration_reaches_each_schemas_tiers_and_no_others() {
     assert_eq!(points(&reader, a0).len(), 10, "data survives the reopen");
 }
 
+/// Sets the series count of one slab. Offset 36 is the series count.
+fn set_count(store: &Path, slab: &str, count: u32) {
+    let file = store.join(slab);
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[36..40].copy_from_slice(&count.to_ne_bytes());
+    std::fs::write(&file, bytes).unwrap();
+}
+
 #[test]
-fn open_repairs_slabs_that_disagree_with_the_index() {
+fn open_finishes_a_registration_that_did_not_reach_every_slab() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("store");
     {
@@ -196,18 +204,46 @@ fn open_repairs_slabs_that_disagree_with_the_index() {
     }
     assert_slabs(&path, [2, 1]);
 
-    // What the routing bug left in a store, or a registration that stopped
-    // half way: a slab whose count belongs to another schema. Offset 36 is
-    // the series count.
-    for (slab, wrong) in [("schema_1/tier_0.slab", 2u32), ("schema_1/tier_2.slab", 0)] {
-        let file = path.join(slab);
-        let mut bytes = std::fs::read(&file).unwrap();
-        bytes[36..40].copy_from_slice(&wrong.to_ne_bytes());
-        std::fs::write(&file, bytes).unwrap();
-    }
+    // A registration saves the index, then writes each slab's directory
+    // entries and, last, its count. Stopped part of the way, some slabs
+    // still have the count from before.
+    set_count(&path, "schema_0/tier_1.slab", 1);
+    set_count(&path, "schema_1/tier_2.slab", 0);
 
+    // A reader is content with that: the slabs know of no series the index
+    // lacks.
+    StoreReader::open(&path).unwrap();
     drop(Store::open_existing(&path).unwrap());
     assert_slabs(&path, [2, 1]);
+}
+
+#[test]
+fn open_refuses_slabs_that_hold_series_the_index_does_not() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store");
+    {
+        let mut store = Store::open(&path, schemas()).unwrap();
+        store.register("a0", &labels("a")).unwrap();
+        store.register("b0", &labels("b")).unwrap();
+    }
+
+    // The other way round cannot come from a registration that stopped. A
+    // slab that counts a series the index does not know has a column of
+    // data nobody can name, and the next series registered would be given
+    // it. Not repaired: refused, and left as it is.
+    let slab = "schema_1/tier_1.slab";
+    let good = std::fs::read(path.join(slab)).unwrap();
+    set_count(&path, slab, 2);
+    let tampered = std::fs::read(path.join(slab)).unwrap();
+
+    assert!(Store::open_existing(&path).is_err());
+    assert!(Store::open(&path, schemas()).is_err());
+    assert!(StoreReader::open(&path).is_err());
+    assert_eq!(std::fs::read(path.join(slab)).unwrap(), tampered);
+
+    std::fs::write(path.join(slab), good).unwrap();
+    drop(Store::open_existing(&path).unwrap());
+    assert_slabs(&path, [1, 1]);
 }
 
 #[test]

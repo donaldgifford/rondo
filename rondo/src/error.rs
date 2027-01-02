@@ -68,6 +68,21 @@ pub enum StoreError {
         reason: String,
     },
 
+    /// An existing store has no series index.
+    ///
+    /// The index is the only record of which series is in which column. A
+    /// store is not opened without it: starting again from an empty index
+    /// would hand the columns of the old series, with their data, to new
+    /// ones.
+    #[error(
+        "store has no series index at '{path}'; it is not opened without one, because the \
+         index is the only record of which series owns which column"
+    )]
+    SeriesIndexMissing {
+        /// The path the index was expected at.
+        path: String,
+    },
+
     /// Schema validation failed when opening an existing store.
     #[error(
         "schema validation failed: existing schema hash {existing:x} does not match expected {expected:x}"
