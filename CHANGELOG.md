@@ -52,6 +52,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(slab)* Refuse a write while another is open, in every build (12J)
 - *(store)* Do not open a store without its series index (12K)
 - *(ring)* Read a sparse ring the same before and after a reopen (12L)
+- *(store)* Check a batch's retention for every schema first (12M)
+- *(slab)* Keep expired rows expired across a recovery (12N)
 
 ### Refactor
 
