@@ -127,7 +127,7 @@ compile_error!(
      valid on read-only memory (see the module documentation of rondo::slab)"
 );
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::path::Path;
@@ -878,8 +878,12 @@ pub struct Slab {
     /// The write sequence, as last stored to the header. Kept here so that a
     /// write stores it without loading it first.
     write_seq: u64,
-    /// The lease that makes this the slab's only writer. Dropped after the
-    /// mapping, which is declared first. Every slab that is a file has one.
+    /// The slab file, open and exclusively locked for as long as this value
+    /// lives. This is what makes it the file's only writable owner: see
+    /// [`Slab::open`]. Dropped after the mapping, which is declared first.
+    /// Every slab that is a file has one.
+    _file: Option<File>,
+    /// The lease of the store the slab belongs to. Dropped last.
     _lease: Option<Arc<WriterLease>>,
 }
 
@@ -942,6 +946,24 @@ type RecoveryGate<'a> = &'a mut dyn FnMut() -> bool;
 
 impl Slab {
     /// Checks that `lease` covers `path`.
+    /// Takes the exclusive lock that makes the caller the one writable owner
+    /// of a slab file. The lock lasts as long as `file` stays open.
+    fn lock_file(file: &File, path: &str) -> Result<()> {
+        match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(TryLockError::WouldBlock) => Err(SlabIoError::AlreadyOpenForWriting {
+                path: path.to_string(),
+            }
+            .into()),
+            Err(TryLockError::Error(source)) => Err(SlabIoError::ReadFailed {
+                path: path.to_string(),
+                offset: 0,
+                source,
+            }
+            .into()),
+        }
+    }
+
     fn check_lease(path: &Path, lease: &WriterLease) -> Result<()> {
         if lease.covers(path) {
             Ok(())
@@ -999,6 +1021,9 @@ impl Slab {
             .write(true)
             .open(path)
             .map_err(write_failed)?;
+        // Nobody else can have opened it for writing yet and kept it: it has
+        // no magic bytes, so it is not a slab to them.
+        Self::lock_file(&file, &path_str)?;
         file.set_len(layout.file_size as u64)
             .map_err(write_failed)?;
 
@@ -1013,6 +1038,7 @@ impl Slab {
             layout,
             path: path_str,
             write_seq: 0,
+            _file: Some(file),
             _lease: Some(Arc::clone(lease)),
         };
         slab.initialize();
@@ -1091,11 +1117,29 @@ impl Slab {
     /// This covers a process that stops. It is not a claim about power loss:
     /// nothing here orders writes to disk.
     ///
+    /// # One writable owner
+    ///
+    /// The file is locked exclusively (`flock`) before anything in it is
+    /// read, and stays locked for as long as the `Slab` lives. A second
+    /// `open` of the same file is refused with
+    /// [`SlabIoError::AlreadyOpenForWriting`], whichever lease it is given,
+    /// whichever name it reaches the file by (a hard link, a symbolic link),
+    /// and whether it comes from this process or another. It is refused
+    /// before it can look at the write sequence, so it cannot mistake a live
+    /// writer's open write for an interrupted one.
+    ///
+    /// The lease says which store the caller is the writer of. The file lock
+    /// is what excludes: two leases on nested directories are different lock
+    /// files and both cover a slab below them, and one lease can be passed
+    /// to `open` any number of times.
+    ///
+    /// [`SlabView`] takes no lock and is never refused.
+    ///
     /// # Errors
     ///
-    /// Returns an error if `lease` does not cover `path`, or if the file
-    /// cannot be opened read-write, is not a slab, or has a size its header
-    /// does not imply. Returns [`SlabIoError::RecoveryRequired`] if the
+    /// Returns an error if `lease` does not cover `path`, if the file is
+    /// already open for writing, or if the file cannot be opened read-write,
+    /// is not a slab, or has a size its header does not imply. Returns [`SlabIoError::RecoveryRequired`] if the
     /// sequence is odd and the pending slot field does not name a slot of
     /// this slab; the file is then left exactly as it was.
     pub fn open<P: AsRef<Path>>(path: P, lease: &Arc<WriterLease>) -> Result<Self> {
@@ -1142,6 +1186,11 @@ impl Slab {
             .open(path)
             .map_err(read_failed)?;
 
+        // Before a byte of it is read: a second writable owner must not get
+        // as far as seeing an odd sequence, which it would take for a dead
+        // writer's and undo.
+        Self::lock_file(&file, &path_str)?;
+
         // Readers may have the file mapped; nothing here takes a reference
         // to the mapped bytes.
         let mmap = MmapRaw::map_raw(&file).map_err(read_failed)?;
@@ -1160,6 +1209,7 @@ impl Slab {
             layout,
             path: path_str,
             write_seq,
+            _file: Some(file),
             _lease: Some(Arc::clone(lease)),
         })
     }
@@ -1564,6 +1614,7 @@ impl Slab {
             layout,
             path,
             write_seq: 0,
+            _file: None,
             _lease: None,
         };
         slab.initialize();
@@ -1588,6 +1639,7 @@ impl Slab {
             layout,
             path,
             write_seq,
+            _file: None,
             _lease: None,
         };
         slab.recover(gate)?;
@@ -2667,6 +2719,87 @@ mod tests {
             }));
             assert!(outcome.is_err(), "clearing {columns} columns is refused");
         }
+    }
+
+    fn assert_already_open(result: Result<Slab>, what: &str) {
+        match result {
+            Err(crate::error::RondoError::SlabIo(SlabIoError::AlreadyOpenForWriting {
+                ..
+            })) => {}
+            Err(other) => panic!("{what}: expected a refused second open, got {other}"),
+            Ok(_) => panic!("{what}: a second writable open was let in"),
+        }
+    }
+
+    #[test]
+    fn test_a_slab_has_one_writable_owner_however_it_is_reached() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = temp_dir.path().join("store");
+        let schema_dir = store.join("schema_0");
+        std::fs::create_dir_all(&schema_dir).unwrap();
+        let path = schema_dir.join("tier_0.slab");
+
+        let lease = WriterLease::acquire(&store).unwrap();
+        let mut slab = Slab::create(&path, &lease, 1, 10, 4, 1_000_000_000).unwrap();
+        slab.set_series_directory(&[0, 1]).unwrap();
+        write_row(&mut slab, 0, 1_000_000_000, &[(0, 1.0), (1, 2.0)]);
+        let before = snapshot(&path);
+
+        // The same lease, again.
+        assert_already_open(Slab::open(&path, &lease), "same lease");
+        // A lease on the schema directory: another lock file, and it covers
+        // the slab as well.
+        let nested = WriterLease::acquire(&schema_dir).unwrap();
+        assert!(nested.covers(&path) && lease.covers(&path));
+        assert_already_open(Slab::open(&path, &nested), "nested lease");
+        // Other names for the same file.
+        let hard = schema_dir.join("hard.slab");
+        std::fs::hard_link(&path, &hard).unwrap();
+        assert_already_open(Slab::open(&hard, &lease), "hard link");
+        let soft = schema_dir.join("soft.slab");
+        std::os::unix::fs::symlink(&path, &soft).unwrap();
+        assert_already_open(Slab::open(&soft, &lease), "symbolic link");
+        // Creating over it is refused because it exists.
+        assert!(Slab::create(&path, &lease, 1, 10, 4, 1_000_000_000).is_err());
+
+        assert_eq!(snapshot(&path), before, "a refused open changes nothing");
+
+        // With the owner in the middle of a row. A second owner that got in
+        // would see an odd sequence and undo the row under the first.
+        let mut slot = slab.begin_write(7).unwrap();
+        slot.set_timestamp(8_000_000_000);
+        slot.set_value(0, 70.0);
+        let during = snapshot(&path);
+        assert_eq!(during[field::WRITE_SEQ] & 1, 1);
+        assert_already_open(Slab::open(&path, &lease), "same lease, mid-write");
+        assert_already_open(Slab::open(&path, &nested), "nested lease, mid-write");
+        assert_already_open(Slab::open(&hard, &lease), "hard link, mid-write");
+        assert_eq!(snapshot(&path), during, "the open row was left alone");
+
+        // Readers are not part of this.
+        let view = SlabView::open(&path).unwrap();
+        assert_eq!(view.view().read_slot(0, 0), SlotRead::Contended);
+
+        slot.set_value(1, 71.0);
+        slot.make_newest();
+        slot.commit();
+        assert_eq!(
+            view.view().read_slot(7, 1),
+            SlotRead::Value(8_000_000_000, 71.0)
+        );
+
+        // Once the owner is gone, any of those ways in works, one at a time.
+        drop(slab);
+        let by_nested = Slab::open(&path, &nested).unwrap();
+        assert_eq!(by_nested.read_timestamp(7), 8_000_000_000);
+        assert_already_open(Slab::open(&hard, &lease), "while the nested one is open");
+        drop(by_nested);
+        let by_link = Slab::open(&hard, &lease).unwrap();
+        assert_eq!(by_link.read_value(7, 0).to_bits(), 70.0f64.to_bits());
+        assert_eq!(
+            view.view().read_slot(7, 0),
+            SlotRead::Value(8_000_000_000, 70.0)
+        );
     }
 
     #[test]

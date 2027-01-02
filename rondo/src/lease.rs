@@ -106,6 +106,12 @@ impl WriterLease {
     /// Whether `path` names a file inside the directory this lease covers.
     ///
     /// The file does not have to exist, but the directory it is in does.
+    ///
+    /// This is a check that a slab is being opened under the right store,
+    /// not what keeps a slab's writer unique. A lease on a store and a lease
+    /// on one of its subdirectories are different locks and both cover the
+    /// slabs below. Uniqueness comes from the lock each writable
+    /// [`Slab`](crate::slab::Slab) holds on its own file.
     #[must_use]
     pub fn covers(&self, path: &Path) -> bool {
         let Some(name) = path.file_name() else {

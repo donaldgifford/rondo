@@ -70,7 +70,8 @@ A store has at most one writer at a time, in any process. The writer holds an ex
 - A second writer gets `StoreError::WriterAlreadyActive` at once. It does not wait, and it has changed nothing.
 - The lock belongs to the open file, so it ends when the process does, however it ends. There is no stale lock to clean up. The file itself is never removed, and its existence means nothing.
 - Readers (`StoreReader`) do not take the lock and are never refused.
-- `Slab::create` and `Slab::open` take the lease as an argument and refuse a path it does not cover, so the slab API cannot be used to write around it.
+- `Slab::create` and `Slab::open` take the lease as an argument and refuse a path it does not cover.
+- Each slab file is also locked exclusively by the `Slab` that has it open for writing, before anything in it is read. The lease alone does not make a slab's owner unique: leases on nested directories are different lock files that cover the same slab, and one lease can be handed to `Slab::open` twice. A second writable open of a slab file is refused with `SlabIoError::AlreadyOpenForWriting`, through any lease and any name for the file (hard link, symbolic link), in any process, and before it could look at the write sequence and take a live writer's open write for an interrupted one.
 
 The lock belongs to the open file, and a process made with `fork` shares its parent's open files. Rondo opens the lock file close-on-exec, so a program the writer starts does not keep the lock. Two things follow from `fork` all the same. A child that is forked and does not exec holds the lock for as long as it lives, even after the writer is gone. And in a writer with several threads, a child that another thread is in the middle of starting holds it for the moment between `fork` and `exec`: a writer that closes its store in that moment has not yet released it, and a process that opens the store right then is refused once.
 

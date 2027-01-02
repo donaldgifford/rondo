@@ -370,6 +370,13 @@ pub enum SlabIoError {
         slot_count: u32,
     },
 
+    /// The slab file is already open for writing, in this process or another.
+    #[error("slab '{path}' is already open for writing")]
+    AlreadyOpenForWriting {
+        /// The slab file path.
+        path: String,
+    },
+
     /// A writable slab was asked for without the lease of its directory.
     #[error("slab '{path}' is not inside the directory of the writer lease ('{lease_dir}')")]
     NotCoveredByLease {
